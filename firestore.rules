@@ -1,0 +1,135 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny all reads and writes by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidTask(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.userId.size() >= 1 &&
+             data.userId.size() <= 128 &&
+             data.title is string &&
+             data.title.size() >= 1 &&
+             data.title.size() <= 200 &&
+             data.deadlineLabel is string &&
+             data.deadlineLabel.size() >= 1 &&
+             data.deadlineLabel.size() <= 120 &&
+             data.deadlineEpochMs is int &&
+             data.deadlineEpochMs >= 0 &&
+             data.deadlineEpochMs <= 4102444800000 &&
+             data.status in ['pending', 'completed'] &&
+             data.auditSyncStatus in ['none', 'local_only', 'synced', 'failed'] &&
+             (!('followUpNote' in data) || (data.followUpNote is string && data.followUpNote.size() <= 500)) &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time &&
+             (
+               (data.status == 'pending' && !('completedAt' in data)) ||
+               (data.status == 'completed' && data.completedAt is timestamp && data.completedAt <= request.time)
+             );
+    }
+
+    function isValidUserMeta(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.userId.size() >= 1 &&
+             data.userId.size() <= 128 &&
+             data.demoSeeded is bool &&
+             data.preferredLanguage in ['EN', 'TE', 'BILINGUAL'] &&
+             data.createdAt is timestamp &&
+             data.createdAt <= request.time &&
+             data.updatedAt is timestamp &&
+             data.updatedAt <= request.time;
+    }
+
+    match /users/{userId}/tasks/{taskId} {
+      allow get: if isOwner(userId) && isValidId(taskId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(taskId) &&
+                       incoming().keys().hasAll(['userId', 'title', 'deadlineLabel', 'deadlineEpochMs', 'status', 'auditSyncStatus', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'title', 'deadlineLabel', 'deadlineEpochMs', 'status', 'followUpNote', 'auditSyncStatus', 'createdAt', 'updatedAt', 'completedAt']) &&
+                       incoming().status == 'pending' &&
+                       incoming().auditSyncStatus == 'none' &&
+                       isValidTask(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(taskId) &&
+                       isValidTask(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         // Action 1: Reschedule or edit pending task
+                         (
+                           existing().status == 'pending' &&
+                           incoming().status == 'pending' &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['title', 'deadlineLabel', 'deadlineEpochMs', 'followUpNote', 'updatedAt'])
+                         ) ||
+                         // Action 2: Mark pending task completed with audit sync status
+                         (
+                           existing().status == 'pending' &&
+                           incoming().status == 'completed' &&
+                           incoming().auditSyncStatus in ['local_only', 'synced', 'failed'] &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'completedAt', 'auditSyncStatus', 'followUpNote', 'updatedAt'])
+                         ) ||
+                         // Action 3: Terminal-state locked except retrying Google Calendar webhook audit sync
+                         (
+                           existing().status == 'completed' &&
+                           incoming().status == 'completed' &&
+                           incoming().completedAt == existing().completedAt &&
+                           incoming().auditSyncStatus in ['synced', 'failed'] &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['auditSyncStatus', 'updatedAt'])
+                         )
+                       );
+
+      allow delete: if isOwner(userId) && isValidId(taskId);
+    }
+
+    match /users/{userId}/meta/{docId} {
+      allow get: if isOwner(userId) && isValidId(docId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(docId) &&
+                       incoming().keys().hasAll(['userId', 'demoSeeded', 'preferredLanguage', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'demoSeeded', 'preferredLanguage', 'createdAt', 'updatedAt']) &&
+                       isValidUserMeta(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(docId) &&
+                       isValidUserMeta(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['demoSeeded', 'preferredLanguage', 'updatedAt']);
+
+      allow delete: if isOwner(userId) && isValidId(docId);
+    }
+  }
+}

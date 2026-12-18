@@ -1,0 +1,117 @@
+{
+  "entities": {
+    "TaskItem": {
+      "title": "TaskItem",
+      "description": "Executive task and audit record owned by an authenticated user",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID"
+        },
+        "title": {
+          "type": "string",
+          "description": "Task title"
+        },
+        "deadlineLabel": {
+          "type": "string",
+          "description": "Human-readable deadline label"
+        },
+        "deadlineEpochMs": {
+          "type": "integer",
+          "description": "Sortable urgency timestamp in epoch milliseconds"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "completed"],
+          "description": "Task lifecycle status"
+        },
+        "followUpNote": {
+          "type": "string",
+          "description": "Optional reschedule or audit note"
+        },
+        "auditSyncStatus": {
+          "type": "string",
+          "enum": ["none", "local_only", "synced", "failed"],
+          "description": "Google Calendar webhook sync state"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when task was created (submit via FieldValue.serverTimestamp())"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when task was last updated (submit via FieldValue.serverTimestamp())"
+        },
+        "completedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when task was marked completed (submit via FieldValue.serverTimestamp())"
+        }
+      },
+      "required": [
+        "userId",
+        "title",
+        "deadlineLabel",
+        "deadlineEpochMs",
+        "status",
+        "auditSyncStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserMeta": {
+      "title": "UserMeta",
+      "description": "Per-user preferences and initial demo-seeding flag",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID"
+        },
+        "demoSeeded": {
+          "type": "boolean",
+          "description": "Whether initial demo tasks have been seeded"
+        },
+        "preferredLanguage": {
+          "type": "string",
+          "enum": ["EN", "TE", "BILINGUAL"],
+          "description": "Active assistant language mode"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile metadata was created (submit via FieldValue.serverTimestamp())"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile metadata was updated (submit via FieldValue.serverTimestamp())"
+        }
+      },
+      "required": [
+        "userId",
+        "demoSeeded",
+        "preferredLanguage",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/tasks/{taskId}": {
+      "schema": {
+        "$ref": "#/entities/TaskItem"
+      },
+      "description": "User-scoped executive tasks and completed audit history"
+    },
+    "/users/{userId}/meta/{docId}": {
+      "schema": {
+        "$ref": "#/entities/UserMeta"
+      },
+      "description": "User-scoped onboarding and language preferences"
+    }
+  }
+}
