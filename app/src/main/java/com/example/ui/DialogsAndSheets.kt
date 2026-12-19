@@ -16,6 +16,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -162,20 +163,37 @@ fun AddTaskDialog(
 }
 
 @Composable
-fun RescheduleTaskDialog(
+fun EditTaskDialog(
     task: TaskItem,
     onDismiss: () -> Unit,
-    onConfirmReschedule: (deadlineLabel: String, deadlineEpochMs: Long, note: String?) -> Unit
+    onConfirmSave: (
+        newTitle: String,
+        newDeadlineLabel: String,
+        presetDeadlineEpochMs: Long?,
+        newNote: String
+    ) -> Unit
 ) {
+    var title by remember(task.id) { mutableStateOf(task.title) }
     var deadlineLabel by remember(task.id) { mutableStateOf(task.deadlineLabel) }
-    var selectedHours by remember { mutableLongStateOf(24L) }
+    var presetEpochMs by remember(task.id) { mutableStateOf<Long?>(null) }
     var note by remember(task.id) { mutableStateOf(task.followUpNote) }
+
+    val hasChanges = title.trim() != task.title.trim() ||
+        deadlineLabel.trim() != task.deadlineLabel.trim() ||
+        note.trim() != task.followUpNote.trim()
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Default.Edit,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary
+            )
+        },
         title = {
             Text(
-                text = "Follow-up / Reschedule",
+                text = "Edit Task",
                 style = MaterialTheme.typography.titleLarge
             )
         },
@@ -184,21 +202,50 @@ fun RescheduleTaskDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text(
-                    text = task.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    fontWeight = FontWeight.SemiBold
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { if (it.length <= 200) title = it },
+                    label = { Text("Task Name") },
+                    maxLines = 3,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("edit_task_name_input")
                 )
                 OutlinedTextField(
                     value = deadlineLabel,
-                    onValueChange = { if (it.length <= 120) deadlineLabel = it },
-                    label = { Text("New Deadline") },
+                    onValueChange = {
+                        if (it.length <= 120) {
+                            deadlineLabel = it
+                            presetEpochMs = null
+                        }
+                    },
+                    label = { Text("Deadline") },
+                    placeholder = { Text("e.g., Today, 6:30 PM or Tomorrow, 11 AM") },
                     singleLine = true,
+                    leadingIcon = {
+                        Icon(Icons.Default.Schedule, contentDescription = null)
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("reschedule_deadline_input")
+                        .testTag("edit_task_deadline_input")
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    DEADLINE_PRESETS.take(2).forEach { preset ->
+                        FilterChip(
+                            selected = deadlineLabel == preset.label,
+                            onClick = {
+                                deadlineLabel = preset.label
+                                presetEpochMs = System.currentTimeMillis() +
+                                    TimeUnit.HOURS.toMillis(preset.hoursFromNow)
+                            },
+                            label = { Text(preset.label, style = MaterialTheme.typography.labelSmall) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -208,7 +255,8 @@ fun RescheduleTaskDialog(
                             selected = deadlineLabel == preset.label,
                             onClick = {
                                 deadlineLabel = preset.label
-                                selectedHours = preset.hoursFromNow
+                                presetEpochMs = System.currentTimeMillis() +
+                                    TimeUnit.HOURS.toMillis(preset.hoursFromNow)
                             },
                             label = { Text(preset.label, style = MaterialTheme.typography.labelSmall) },
                             modifier = Modifier.weight(1f)
@@ -218,24 +266,28 @@ fun RescheduleTaskDialog(
                 OutlinedTextField(
                     value = note,
                     onValueChange = { if (it.length <= 500) note = it },
-                    label = { Text("Follow-up Note") },
+                    label = { Text("Follow-up Note (Optional)") },
                     maxLines = 3,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("reschedule_note_input")
+                        .testTag("edit_task_note_input")
                 )
             }
         },
         confirmButton = {
             Button(
                 onClick = {
-                    val epoch = System.currentTimeMillis() + TimeUnit.HOURS.toMillis(selectedHours)
-                    onConfirmReschedule(deadlineLabel.trim(), epoch, note.trim().ifEmpty { null })
+                    onConfirmSave(
+                        title.trim(),
+                        deadlineLabel.trim(),
+                        presetEpochMs,
+                        note.trim()
+                    )
                 },
-                enabled = deadlineLabel.isNotBlank(),
-                modifier = Modifier.testTag("confirm_reschedule_button")
+                enabled = title.isNotBlank() && deadlineLabel.isNotBlank() && hasChanges,
+                modifier = Modifier.testTag("confirm_edit_task_button")
             ) {
-                Text("Update Deadline")
+                Text("Save Changes")
             }
         },
         dismissButton = {

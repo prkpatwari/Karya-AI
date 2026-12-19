@@ -42,6 +42,7 @@ import com.example.data.WebhookSettings
 import com.example.model.AuditSyncStatus
 import com.example.model.TaskItem
 import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 @Composable
@@ -143,7 +144,7 @@ private fun AuditSummaryHeader(
                     text = if (webhookConfigured) {
                         "Google Calendar webhook connected"
                     } else {
-                        "Saved locally & in cloud; tap Settings to link Calendar webhook"
+                        "Saved locally on this device; tap Settings to link Calendar webhook"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
@@ -168,8 +169,8 @@ private fun AuditHistoryCard(
     onRetrySync: () -> Unit,
     onDelete: () -> Unit
 ) {
-    val completedFormatted = task.completedAt?.toDate()?.let {
-        SimpleDateFormat("MMM d, yyyy · h:mm a", Locale.US).format(it)
+    val completedFormatted = task.completedAtMs?.let {
+        SimpleDateFormat("MMM d, yyyy · h:mm a", Locale.US).format(Date(it))
     } ?: "Just now"
 
     val (badgeText, badgeBg, badgeFg, badgeIcon) = when (task.syncStatus) {

@@ -7,7 +7,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,7 +22,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -78,6 +76,7 @@ fun AssistantPanel(
     isSpeaking: Boolean,
     alwaysExpanded: Boolean,
     onSendMessage: (text: String, speakReplyAfter: Boolean) -> Unit,
+    onAddTaskClick: () -> Unit,
     onSpeakText: (String) -> Unit,
     onStopSpeaking: () -> Unit,
     onConfirmTaskComplete: (TaskItem) -> Unit,
@@ -264,33 +263,17 @@ fun AssistantPanel(
                 }
             }
 
-            // Quick AI triggers: Add, Read, Update, Delete
+            // Quick AI trigger: Add
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 14.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 AssistChip(
-                    onClick = { onSendMessage("add task", readRepliesAloud) },
+                    onClick = onAddTaskClick,
                     label = { Text("Add") },
                     modifier = Modifier.testTag("quick_add_task_chip")
-                )
-                AssistChip(
-                    onClick = { onSendMessage("read task", readRepliesAloud) },
-                    label = { Text("Read") },
-                    modifier = Modifier.testTag("quick_read_tasks_chip")
-                )
-                AssistChip(
-                    onClick = { onSendMessage("task update", readRepliesAloud) },
-                    label = { Text("Update") },
-                    modifier = Modifier.testTag("quick_task_update_chip")
-                )
-                AssistChip(
-                    onClick = { onSendMessage("delete task", readRepliesAloud) },
-                    label = { Text("Delete") },
-                    modifier = Modifier.testTag("quick_delete_task_chip")
                 )
             }
 

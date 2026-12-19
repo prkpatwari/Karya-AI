@@ -24,8 +24,10 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 private const val TAG = "AiAssistantRepo"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
@@ -69,6 +71,11 @@ data class AssistantTurnResult(
     val deadlineHoursFromNow: Double? = null,
     val targetTaskId: String? = null,
     val followUpNote: String? = null
+)
+
+data class ParsedDeadline(
+    val deadlineLabel: String,
+    val deadlineEpochMs: Long
 )
 
 class AiAssistantRepository {
@@ -130,7 +137,7 @@ class AiAssistantRepository {
                - Read ONLY the not-completed (pending) tasks provided in context (NEVER completed audit tasks).
                - State the count first, then list each pending task with its deadline in urgency order.
                - If 0 pending tasks, say: "No pending tasks right now."
-               - End by asking: "Would you like to add a new task, update a task, or delete one?"
+               - ONLY read the pending task list and stop. Do NOT ask or say anything about adding, updating, or deleting tasks after reading the list.
 
             3. UPDATE TASK ("task update", "update task", "update", "reschedule", "done", "complete", "move to audit"):
                - If no specific task is named, ask which pending task to update (referencing the most urgent pending task) and ask:
@@ -173,6 +180,38 @@ class AiAssistantRepository {
             modelName = "gemini-3.5-flash-lite",
             generationConfig = buildGenerationConfig(ThinkingLevel.MINIMAL),
             systemInstruction = systemPrompt
+        )
+    }
+
+    private val deadlineSchema = Schema.obj(
+        properties = mapOf(
+            "deadlineLabel" to Schema.string(
+                description = "Clean short deadline label like 'Today, 5:00 PM', 'Tomorrow, 11:00 AM', or 'Mon, Dec 21, 3:00 PM'"
+            ),
+            "deadlineHoursFromNow" to Schema.double(
+                description = "Accurate hours from current local time until that deadline (minimum 0.25)"
+            )
+        )
+    )
+
+    private val deadlineParserModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.5-flash-lite",
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = this@AiAssistantRepository.deadlineSchema
+                maxOutputTokens = 512
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.MINIMAL
+                }
+            },
+            systemInstruction = content {
+                text(
+                    "Convert the user's spoken deadline phrase into a clean concise English deadlineLabel " +
+                        "(e.g., 'Today, 5:00 PM', 'Tomorrow, 10:30 AM', 'In 2 Hours') and deadlineHoursFromNow " +
+                        "relative to CURRENT_LOCAL_TIME. Return only valid JSON matching the schema."
+                )
+            }
         )
     }
 
@@ -255,6 +294,172 @@ class AiAssistantRepository {
 
     private companion object {
         const val FALLBACK_MODEL_NAME = "gemini-3.5-flash-lite"
+        const val DEADLINE_PARSE_TIMEOUT_MS = 4_500L
+    }
+
+    suspend fun parseDeadlineFromSpeech(spokenText: String): ParsedDeadline {
+        val cleaned = spokenText.trim()
+        if (cleaned.isEmpty()) {
+            return ParsedDeadline(
+                deadlineLabel = "Today, 5:00 PM",
+                deadlineEpochMs = System.currentTimeMillis() + TimeUnit.HOURS.toMillis(2)
+            )
+        }
+        // Fast path: recognize common spoken times/days instantly without waiting on network.
+        parseDeadlineLocallyOrNull(cleaned)?.let { return it }
+
+        val nowFormatted = SimpleDateFormat("EEE, MMM d, yyyy h:mm a", Locale.US).format(Date())
+        try {
+            val rawJson = withTimeout(DEADLINE_PARSE_TIMEOUT_MS) {
+                deadlineParserModel.generateContent(
+                    "CURRENT_LOCAL_TIME: $nowFormatted\nSPOKEN_DEADLINE: \"$cleaned\""
+                ).text.orEmpty()
+            }
+            if (rawJson.isNotBlank()) {
+                val json = JSONObject(rawJson)
+                val label = json.optString("deadlineLabel").trim()
+                val hours = json.optDouble("deadlineHoursFromNow", Double.NaN)
+                if (label.isNotEmpty() && !hours.isNaN() && hours > 0.0) {
+                    val minutes = (hours * 60.0).toLong().coerceIn(5L, 60L * 24L * 365L)
+                    return ParsedDeadline(
+                        deadlineLabel = label.take(120),
+                        deadlineEpochMs = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(minutes)
+                    )
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "AI deadline parse fell back to spoken text for '$cleaned'", e)
+        }
+        val formattedSpoken = cleaned.replaceFirstChar {
+            if (it.isLowerCase()) it.titlecase(Locale.US) else it.toString()
+        }.take(120)
+        return ParsedDeadline(
+            deadlineLabel = formattedSpoken,
+            deadlineEpochMs = System.currentTimeMillis() + TimeUnit.HOURS.toMillis(2)
+        )
+    }
+
+    private fun parseDeadlineLocallyOrNull(spokenText: String): ParsedDeadline? {
+        val now = System.currentTimeMillis()
+        val lower = spokenText.trim().lowercase(Locale.US)
+        val cal = Calendar.getInstance()
+
+        // Match relative hours / minutes e.g. "in 2 hours", "in 30 minutes", "after 1 hour"
+        val inMinutesMatch = Regex("""(?:in|after)\s+(\d+)\s*(?:min|mins|minute|minutes)""").find(lower)
+        if (inMinutesMatch != null) {
+            val mins = inMinutesMatch.groupValues[1].toLongOrNull()?.coerceIn(1L, 10_080L) ?: 30L
+            return ParsedDeadline(
+                deadlineLabel = "In $mins min",
+                deadlineEpochMs = now + TimeUnit.MINUTES.toMillis(mins)
+            )
+        }
+        val inHoursMatch = Regex("""(?:in|after)\s+(\d+(?:\.\d+)?)\s*(?:hr|hrs|hour|hours)""").find(lower)
+        if (inHoursMatch != null) {
+            val hrs = inHoursMatch.groupValues[1].toDoubleOrNull()?.coerceIn(0.25, 720.0) ?: 1.0
+            val mins = (hrs * 60.0).toLong().coerceAtLeast(15L)
+            val label = if (hrs == 1.0) "In 1 hour" else "In ${inHoursMatch.groupValues[1]} hours"
+            return ParsedDeadline(
+                deadlineLabel = label,
+                deadlineEpochMs = now + TimeUnit.MINUTES.toMillis(mins)
+            )
+        }
+
+        // Day offset detection
+        var dayOffset = 0
+        var hasExplicitDay = false
+        when {
+            "day after tomorrow" in lower -> {
+                dayOffset = 2; hasExplicitDay = true
+            }
+            "tomorrow" in lower -> {
+                dayOffset = 1; hasExplicitDay = true
+            }
+            "today" in lower || "tonight" in lower -> {
+                dayOffset = 0; hasExplicitDay = true
+            }
+            else -> {
+                val weekdays = listOf(
+                    "sunday" to Calendar.SUNDAY,
+                    "monday" to Calendar.MONDAY,
+                    "tuesday" to Calendar.TUESDAY,
+                    "wednesday" to Calendar.WEDNESDAY,
+                    "thursday" to Calendar.THURSDAY,
+                    "friday" to Calendar.FRIDAY,
+                    "saturday" to Calendar.SATURDAY
+                )
+                for ((name, dow) in weekdays) {
+                    if (Regex("""\b$name\b""").containsMatchIn(lower)) {
+                        val todayDow = cal.get(Calendar.DAY_OF_WEEK)
+                        var diff = (dow - todayDow + 7) % 7
+                        if (diff == 0) diff = 7
+                        dayOffset = diff
+                        hasExplicitDay = true
+                        break
+                    }
+                }
+            }
+        }
+        if (dayOffset > 0) {
+            cal.add(Calendar.DAY_OF_YEAR, dayOffset)
+        }
+
+        // Time detection e.g. "5 pm", "10:30 am", "17:00", "at 6", "morning", "evening"
+        val timeMatch = Regex("""\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?\b""").find(lower)
+        var hour: Int? = null
+        var minute = 0
+        if (timeMatch != null) {
+            val h = timeMatch.groupValues[1].toIntOrNull()
+            val m = timeMatch.groupValues[2].toIntOrNull() ?: 0
+            val ampm = timeMatch.groupValues[3].replace(".", "")
+            if (h != null && h in 0..23 && m in 0..59) {
+                hour = when {
+                    ampm == "pm" && h in 1..11 -> h + 12
+                    ampm == "am" && h == 12 -> 0
+                    ampm.isEmpty() && h in 1..7 && ("evening" in lower || "night" in lower || "afternoon" in lower || "today" in lower) -> h + 12
+                    ampm.isEmpty() && h in 1..6 && !hasExplicitDay -> h + 12
+                    else -> h
+                }
+                minute = m
+            }
+        } else {
+            hour = when {
+                "morning" in lower -> 9
+                "noon" in lower || "lunch" in lower -> 12
+                "afternoon" in lower -> 15
+                "evening" in lower -> 18
+                "tonight" in lower || "night" in lower -> 20
+                hasExplicitDay -> 11
+                else -> null
+            }
+        }
+
+        if (hour != null) {
+            cal.set(Calendar.HOUR_OF_DAY, hour)
+            cal.set(Calendar.MINUTE, minute)
+            cal.set(Calendar.SECOND, 0)
+            cal.set(Calendar.MILLISECOND, 0)
+            if (!hasExplicitDay && cal.timeInMillis <= now) {
+                cal.add(Calendar.DAY_OF_YEAR, 1)
+                dayOffset = 1
+            }
+            val timeFmt = SimpleDateFormat("h:mm a", Locale.US).format(cal.time)
+            val label = when (dayOffset) {
+                0 -> "Today, $timeFmt"
+                1 -> "Tomorrow, $timeFmt"
+                else -> {
+                    val dayFmt = SimpleDateFormat("EEE, MMM d", Locale.US).format(cal.time)
+                    "$dayFmt, $timeFmt"
+                }
+            }
+            return ParsedDeadline(
+                deadlineLabel = label,
+                deadlineEpochMs = cal.timeInMillis.coerceAtLeast(now + TimeUnit.MINUTES.toMillis(5))
+            )
+        }
+
+        return null
     }
 
     suspend fun processAssistantTurn(

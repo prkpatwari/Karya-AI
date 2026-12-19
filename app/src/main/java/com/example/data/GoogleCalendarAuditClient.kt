@@ -45,7 +45,7 @@ class GoogleCalendarAuditClient(
     suspend fun logCompletedTaskToCalendar(
         task: TaskItem,
         settings: WebhookSettings,
-        completedAtMillis: Long = task.completedAt?.toDate()?.time ?: System.currentTimeMillis()
+        completedAtMillis: Long = task.completedAtMs ?: System.currentTimeMillis()
     ): CalendarAuditResult {
         val url = settings.webhookUrl.trim()
         if (!settings.isConfigured) {

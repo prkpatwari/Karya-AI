@@ -25,6 +25,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EditCalendar
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.StopCircle
@@ -64,6 +65,7 @@ fun RunningTab(
     onStopSpeaking: () -> Unit,
     onRequestComplete: (TaskItem) -> Unit,
     onConfirmCompleteFromChat: (TaskItem) -> Unit,
+    onEditTaskName: (TaskItem) -> Unit,
     onRequestReschedule: (TaskItem) -> Unit,
     onDeleteTask: (TaskItem) -> Unit,
     onSendAssistantMessage: (text: String, speakReplyAfter: Boolean) -> Unit,
@@ -89,6 +91,7 @@ fun RunningTab(
                     onReadAloudPending = onReadAloudPending,
                     onStopSpeaking = onStopSpeaking,
                     onRequestComplete = onRequestComplete,
+                    onEditTaskName = onEditTaskName,
                     onRequestReschedule = onRequestReschedule,
                     onDeleteTask = onDeleteTask,
                     modifier = Modifier
@@ -102,6 +105,7 @@ fun RunningTab(
                     isSpeaking = isSpeaking,
                     alwaysExpanded = true,
                     onSendMessage = onSendAssistantMessage,
+                    onAddTaskClick = onAddTaskClick,
                     onSpeakText = onSpeakText,
                     onStopSpeaking = onStopSpeaking,
                     onConfirmTaskComplete = onConfirmCompleteFromChat,
@@ -121,6 +125,7 @@ fun RunningTab(
                     onReadAloudPending = onReadAloudPending,
                     onStopSpeaking = onStopSpeaking,
                     onRequestComplete = onRequestComplete,
+                    onEditTaskName = onEditTaskName,
                     onRequestReschedule = onRequestReschedule,
                     onDeleteTask = onDeleteTask,
                     modifier = Modifier
@@ -134,6 +139,7 @@ fun RunningTab(
                     isSpeaking = isSpeaking,
                     alwaysExpanded = false,
                     onSendMessage = onSendAssistantMessage,
+                    onAddTaskClick = onAddTaskClick,
                     onSpeakText = onSpeakText,
                     onStopSpeaking = onStopSpeaking,
                     onConfirmTaskComplete = onConfirmCompleteFromChat,
@@ -153,6 +159,7 @@ private fun RunningTasksColumn(
     onReadAloudPending: () -> Unit,
     onStopSpeaking: () -> Unit,
     onRequestComplete: (TaskItem) -> Unit,
+    onEditTaskName: (TaskItem) -> Unit,
     onRequestReschedule: (TaskItem) -> Unit,
     onDeleteTask: (TaskItem) -> Unit,
     modifier: Modifier = Modifier
@@ -218,6 +225,7 @@ private fun RunningTasksColumn(
                         RunningTaskCard(
                             task = task,
                             onCompleteClick = { onRequestComplete(task) },
+                            onEditNameClick = { onEditTaskName(task) },
                             onRescheduleClick = { onRequestReschedule(task) },
                             onDeleteClick = { onDeleteTask(task) }
                         )
@@ -331,6 +339,7 @@ private fun RunningBriefingHeader(
 private fun RunningTaskCard(
     task: TaskItem,
     onCompleteClick: () -> Unit,
+    onEditNameClick: () -> Unit,
     onRescheduleClick: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
@@ -399,16 +408,29 @@ private fun RunningTaskCard(
                         }
                     }
                 }
-                IconButton(
-                    onClick = onDeleteClick,
-                    modifier = Modifier.testTag("delete_pending_task_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.DeleteOutline,
-                        contentDescription = "Delete ${task.title}",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(20.dp)
-                    )
+                Row(verticalAlignment = Alignment.Top) {
+                    IconButton(
+                        onClick = onEditNameClick,
+                        modifier = Modifier.testTag("edit_task_name_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Edit,
+                            contentDescription = "Edit task name for ${task.title}",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onDeleteClick,
+                        modifier = Modifier.testTag("delete_pending_task_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteOutline,
+                            contentDescription = "Delete ${task.title}",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
             }
 

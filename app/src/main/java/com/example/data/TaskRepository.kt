@@ -1,340 +1,251 @@
 package com.example.data
 
 import android.content.Context
-import com.example.R
-import com.example.firebase.OperationType
-import com.example.firebase.handleFirestoreError
+import android.util.Log
+import com.example.data.local.TaskDao
+import com.example.data.local.TaskEntity
 import com.example.model.AuditSyncStatus
 import com.example.model.TaskItem
 import com.example.model.TaskStatus
-import com.example.model.UserMeta
-import com.google.firebase.Firebase
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.DocumentSnapshot
-import com.google.firebase.firestore.FieldValue
-import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.FirebaseFirestoreException
-import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.tasks.await
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
+private const val TAG = "TaskRepository"
+private const val META_PREFS_NAME = "karya_local_meta"
+private const val KEY_DEMO_SEEDED = "demo_tasks_seeded"
+
 class TaskRepository(
-    private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
+    private val taskDao: TaskDao,
+    context: Context
 ) {
-    constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
+    private val prefs = context.applicationContext.getSharedPreferences(
+        META_PREFS_NAME,
+        Context.MODE_PRIVATE
     )
 
-    private fun requireAuthenticatedUid(expectedUserId: String): String {
-        val uid = auth.currentUser?.uid
-            ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
-        check(uid == expectedUserId) { "Signed-in user changed; refusing cross-user operation." }
-        return uid
-    }
-
-    fun observeTasks(userId: String): Flow<List<TaskItem>> = flow {
-        val uid = requireAuthenticatedUid(userId)
-        val path = "users/$uid/tasks"
-        emitAll(
-            db.collection("users").document(uid).collection("tasks")
-                .snapshots()
-                .map { snapshot ->
-                    snapshot.toObjects(
-                        TaskItem::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    )
-                }
-                .catch { error ->
-                    val firestoreError = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
-                    if (firestoreError == null && error is CancellationException) throw error
-                    val exceptionToLog = firestoreError ?: (error as? Exception)
-                    if (exceptionToLog != null && auth.currentUser?.uid == uid) {
-                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
-                    }
-                    throw error
-                }
-        )
-    }
-
-    fun observeUserMeta(userId: String): Flow<UserMeta?> = flow {
-        val uid = requireAuthenticatedUid(userId)
-        val path = "users/$uid/meta/profile"
-        emitAll(
-            db.collection("users").document(uid).collection("meta").document("profile")
-                .snapshots()
-                .map { snapshot ->
-                    if (snapshot.exists()) {
-                        snapshot.toObject(
-                            UserMeta::class.java,
-                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                        )
-                    } else {
-                        null
-                    }
-                }
-                .catch { error ->
-                    val firestoreError = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
-                    if (firestoreError == null && error is CancellationException) throw error
-                    val exceptionToLog = firestoreError ?: (error as? Exception)
-                    if (exceptionToLog != null && auth.currentUser?.uid == uid) {
-                        handleFirestoreError(exceptionToLog, OperationType.GET, path)
-                    }
-                    throw error
-                }
-        )
-    }
-
-    suspend fun ensureDemoTasksSeeded(userId: String): Result<Unit> {
-        val metaPath = "users/$userId/meta/profile"
-        return try {
-            val uid = requireAuthenticatedUid(userId)
-            val metaRef = db.collection("users").document(uid).collection("meta").document("profile")
-            val metaSnapshot = metaRef.get().await()
-            if (metaSnapshot.exists()) {
-                return Result.success(Unit)
-            }
-
-            val tasksCol = db.collection("users").document(uid).collection("tasks")
-            val existingTasks = tasksCol.limit(1).get().await()
-
-            val batch = db.batch()
-            batch.set(
-                metaRef,
-                mapOf(
-                    "userId" to uid,
-                    "demoSeeded" to true,
-                    "preferredLanguage" to "EN",
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            )
-
-            if (existingTasks.isEmpty) {
-                val now = System.currentTimeMillis()
-                val demoTasks = listOf(
-                    Triple(
-                        "Daily Branch Audit Checklist",
-                        "Today, 5:00 PM",
-                        now + TimeUnit.HOURS.toMillis(2)
-                    ),
-                    Triple(
-                        "Follow up on FD renewal call",
-                        "Today, 6:30 PM",
-                        now + TimeUnit.HOURS.toMillis(4)
-                    ),
-                    Triple(
-                        "Review staff tracker",
-                        "Tomorrow, 11:00 AM",
-                        now + TimeUnit.HOURS.toMillis(18)
-                    )
-                )
-                demoTasks.forEach { (title, deadlineLabel, deadlineEpochMs) ->
-                    val docRef = tasksCol.document()
-                    batch.set(
-                        docRef,
-                        mapOf(
-                            "userId" to uid,
-                            "title" to title,
-                            "deadlineLabel" to deadlineLabel,
-                            "deadlineEpochMs" to deadlineEpochMs.coerceIn(0L, 4102444800000L),
-                            "status" to TaskStatus.PENDING.wireValue,
-                            "auditSyncStatus" to AuditSyncStatus.NONE.wireValue,
-                            "createdAt" to FieldValue.serverTimestamp(),
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    )
-                }
-            }
-
-            batch.commit().await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, metaPath)
-            Result.failure(e)
+    fun observeTasks(): Flow<List<TaskItem>> =
+        taskDao.observeAllTasks().map { entities ->
+            entities.map { it.toDomain() }
         }
+
+    suspend fun ensureDemoTasksSeeded(): Result<Unit> = try {
+        val alreadySeeded = prefs.getBoolean(KEY_DEMO_SEEDED, false)
+        if (!alreadySeeded) {
+            if (taskDao.countTasks() == 0) {
+                val now = System.currentTimeMillis()
+                val demoEntities = listOf(
+                    TaskEntity(
+                        id = UUID.randomUUID().toString(),
+                        title = "Daily Branch Audit Checklist",
+                        deadlineLabel = "Today, 5:00 PM",
+                        deadlineEpochMs = now + TimeUnit.HOURS.toMillis(2),
+                        status = TaskStatus.PENDING.wireValue,
+                        auditSyncStatus = AuditSyncStatus.NONE.wireValue,
+                        createdAtMs = now,
+                        updatedAtMs = now
+                    ),
+                    TaskEntity(
+                        id = UUID.randomUUID().toString(),
+                        title = "Follow up on FD renewal call",
+                        deadlineLabel = "Today, 6:30 PM",
+                        deadlineEpochMs = now + TimeUnit.HOURS.toMillis(4),
+                        status = TaskStatus.PENDING.wireValue,
+                        auditSyncStatus = AuditSyncStatus.NONE.wireValue,
+                        createdAtMs = now + 1L,
+                        updatedAtMs = now + 1L
+                    ),
+                    TaskEntity(
+                        id = UUID.randomUUID().toString(),
+                        title = "Review staff tracker",
+                        deadlineLabel = "Tomorrow, 11:00 AM",
+                        deadlineEpochMs = now + TimeUnit.HOURS.toMillis(18),
+                        status = TaskStatus.PENDING.wireValue,
+                        auditSyncStatus = AuditSyncStatus.NONE.wireValue,
+                        createdAtMs = now + 2L,
+                        updatedAtMs = now + 2L
+                    )
+                )
+                taskDao.insertTasks(demoEntities)
+            }
+            prefs.edit().putBoolean(KEY_DEMO_SEEDED, true).apply()
+        }
+        Result.success(Unit)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.e(TAG, "Failed to seed initial local tasks", e)
+        Result.failure(e)
     }
 
     suspend fun createTask(
-        userId: String,
         title: String,
         deadlineLabel: String,
         deadlineEpochMs: Long,
         followUpNote: String? = null
-    ): Result<String> {
-        var docPath = "users/$userId/tasks"
-        return try {
-            val uid = requireAuthenticatedUid(userId)
-            val cleanTitle = title.trim().take(200)
-            val cleanDeadline = deadlineLabel.trim().take(120)
-            require(cleanTitle.isNotEmpty()) { "Task title must not be blank." }
-            require(cleanDeadline.isNotEmpty()) { "Deadline must not be blank." }
+    ): Result<String> = try {
+        val cleanTitle = title.trim().take(200)
+        val cleanDeadline = deadlineLabel.trim().take(120)
+        require(cleanTitle.isNotEmpty()) { "Task title must not be blank." }
+        require(cleanDeadline.isNotEmpty()) { "Deadline must not be blank." }
 
-            val docRef = db.collection("users").document(uid).collection("tasks").document()
-            docPath = docRef.path
-            val cleanNote = followUpNote?.trim()?.take(500)?.takeIf { it.isNotEmpty() }
-
-            @Suppress("UNCHECKED_CAST")
-            val payload = mapOf(
-                "userId" to uid,
-                "title" to cleanTitle,
-                "deadlineLabel" to cleanDeadline,
-                "deadlineEpochMs" to deadlineEpochMs.coerceIn(0L, 4102444800000L),
-                "status" to TaskStatus.PENDING.wireValue,
-                "followUpNote" to cleanNote,
-                "auditSyncStatus" to AuditSyncStatus.NONE.wireValue,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            ).filterValues { it != null } as Map<String, Any>
-
-            docRef.set(payload).await()
-            Result.success(docRef.id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, docPath)
-            Result.failure(e)
-        }
+        val now = System.currentTimeMillis()
+        val id = UUID.randomUUID().toString()
+        val entity = TaskEntity(
+            id = id,
+            title = cleanTitle,
+            deadlineLabel = cleanDeadline,
+            deadlineEpochMs = deadlineEpochMs.coerceIn(0L, 4102444800000L),
+            status = TaskStatus.PENDING.wireValue,
+            followUpNote = followUpNote?.trim()?.take(500).orEmpty(),
+            auditSyncStatus = AuditSyncStatus.NONE.wireValue,
+            createdAtMs = now,
+            updatedAtMs = now,
+            completedAtMs = null
+        )
+        taskDao.insertTask(entity)
+        Result.success(id)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.e(TAG, "Failed to create local task", e)
+        Result.failure(e)
     }
 
     suspend fun rescheduleTask(
-        userId: String,
         taskId: String,
         deadlineLabel: String,
         deadlineEpochMs: Long,
         followUpNote: String?
-    ): Result<Unit> {
-        val docPath = "users/$userId/tasks/$taskId"
-        return try {
-            val uid = requireAuthenticatedUid(userId)
-            require(taskId.isNotBlank()) { "Task ID must not be blank." }
-            val cleanDeadline = deadlineLabel.trim().take(120)
-            require(cleanDeadline.isNotEmpty()) { "New deadline must not be blank." }
+    ): Result<Unit> = try {
+        require(taskId.isNotBlank()) { "Task ID must not be blank." }
+        val cleanDeadline = deadlineLabel.trim().take(120)
+        require(cleanDeadline.isNotEmpty()) { "New deadline must not be blank." }
 
-            val updates = mutableMapOf<String, Any>(
-                "deadlineLabel" to cleanDeadline,
-                "deadlineEpochMs" to deadlineEpochMs.coerceIn(0L, 4102444800000L),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            val cleanNote = followUpNote?.trim()?.take(500)
-            if (!cleanNote.isNullOrEmpty()) {
-                updates["followUpNote"] = cleanNote
-            }
+        val cleanNote = followUpNote?.trim()?.take(500)?.takeIf { it.isNotEmpty() }
+        taskDao.rescheduleTask(
+            taskId = taskId,
+            deadlineLabel = cleanDeadline,
+            deadlineEpochMs = deadlineEpochMs.coerceIn(0L, 4102444800000L),
+            followUpNote = cleanNote,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        Result.success(Unit)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.e(TAG, "Failed to reschedule local task", e)
+        Result.failure(e)
+    }
 
-            db.collection("users").document(uid)
-                .collection("tasks").document(taskId)
-                .update(updates)
-                .await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docPath)
-            Result.failure(e)
-        }
+    suspend fun updateTaskTitle(
+        taskId: String,
+        newTitle: String
+    ): Result<Unit> = try {
+        require(taskId.isNotBlank()) { "Task ID must not be blank." }
+        val cleanTitle = newTitle.trim().take(200)
+        require(cleanTitle.isNotEmpty()) { "Task name must not be blank." }
+        taskDao.updateTaskTitle(
+            taskId = taskId,
+            title = cleanTitle,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        Result.success(Unit)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.e(TAG, "Failed to update local task title", e)
+        Result.failure(e)
+    }
+
+    suspend fun updateTaskDetails(
+        taskId: String,
+        title: String,
+        deadlineLabel: String,
+        deadlineEpochMs: Long,
+        followUpNote: String
+    ): Result<Unit> = try {
+        require(taskId.isNotBlank()) { "Task ID must not be blank." }
+        val cleanTitle = title.trim().take(200)
+        val cleanDeadline = deadlineLabel.trim().take(120)
+        require(cleanTitle.isNotEmpty()) { "Task name must not be blank." }
+        require(cleanDeadline.isNotEmpty()) { "Deadline must not be blank." }
+        taskDao.updateTaskDetails(
+            taskId = taskId,
+            title = cleanTitle,
+            deadlineLabel = cleanDeadline,
+            deadlineEpochMs = deadlineEpochMs.coerceIn(0L, 4102444800000L),
+            followUpNote = followUpNote.trim().take(500),
+            updatedAtMs = System.currentTimeMillis()
+        )
+        Result.success(Unit)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.e(TAG, "Failed to update local task details", e)
+        Result.failure(e)
     }
 
     suspend fun markTaskCompleted(
-        userId: String,
         taskId: String,
         auditSyncStatus: AuditSyncStatus,
         followUpNote: String? = null
-    ): Result<Unit> {
-        val docPath = "users/$userId/tasks/$taskId"
-        return try {
-            val uid = requireAuthenticatedUid(userId)
-            require(taskId.isNotBlank()) { "Task ID must not be blank." }
-            val safeSyncStatus = when (auditSyncStatus) {
-                AuditSyncStatus.NONE -> AuditSyncStatus.LOCAL_ONLY
-                else -> auditSyncStatus
-            }
-
-            val updates = mutableMapOf<String, Any>(
-                "status" to TaskStatus.COMPLETED.wireValue,
-                "completedAt" to FieldValue.serverTimestamp(),
-                "auditSyncStatus" to safeSyncStatus.wireValue,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            val cleanNote = followUpNote?.trim()?.take(500)
-            if (!cleanNote.isNullOrEmpty()) {
-                updates["followUpNote"] = cleanNote
-            }
-
-            db.collection("users").document(uid)
-                .collection("tasks").document(taskId)
-                .update(updates)
-                .await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docPath)
-            Result.failure(e)
+    ): Result<Unit> = try {
+        require(taskId.isNotBlank()) { "Task ID must not be blank." }
+        val safeSyncStatus = when (auditSyncStatus) {
+            AuditSyncStatus.NONE -> AuditSyncStatus.LOCAL_ONLY
+            else -> auditSyncStatus
         }
+        val now = System.currentTimeMillis()
+        val cleanNote = followUpNote?.trim()?.take(500)?.takeIf { it.isNotEmpty() }
+        taskDao.markTaskCompleted(
+            taskId = taskId,
+            status = TaskStatus.COMPLETED.wireValue,
+            completedAtMs = now,
+            auditSyncStatus = safeSyncStatus.wireValue,
+            followUpNote = cleanNote,
+            updatedAtMs = now
+        )
+        Result.success(Unit)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.e(TAG, "Failed to mark local task completed", e)
+        Result.failure(e)
     }
 
     suspend fun updateAuditSyncStatus(
-        userId: String,
         taskId: String,
         auditSyncStatus: AuditSyncStatus
-    ): Result<Unit> {
-        val docPath = "users/$userId/tasks/$taskId"
-        return try {
-            val uid = requireAuthenticatedUid(userId)
-            require(taskId.isNotBlank()) { "Task ID must not be blank." }
-            val safeStatus = when (auditSyncStatus) {
-                AuditSyncStatus.SYNCED -> AuditSyncStatus.SYNCED
-                else -> AuditSyncStatus.FAILED
-            }
-
-            db.collection("users").document(uid)
-                .collection("tasks").document(taskId)
-                .update(
-                    mapOf(
-                        "auditSyncStatus" to safeStatus.wireValue,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                )
-                .await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docPath)
-            Result.failure(e)
+    ): Result<Unit> = try {
+        require(taskId.isNotBlank()) { "Task ID must not be blank." }
+        val safeStatus = when (auditSyncStatus) {
+            AuditSyncStatus.SYNCED -> AuditSyncStatus.SYNCED
+            else -> AuditSyncStatus.FAILED
         }
+        taskDao.updateAuditSyncStatus(
+            taskId = taskId,
+            auditSyncStatus = safeStatus.wireValue,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        Result.success(Unit)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.e(TAG, "Failed to update local audit sync status", e)
+        Result.failure(e)
     }
 
-    suspend fun deleteTask(userId: String, taskId: String): Result<Unit> {
-        val docPath = "users/$userId/tasks/$taskId"
-        return try {
-            val uid = requireAuthenticatedUid(userId)
-            require(taskId.isNotBlank()) { "Task ID must not be blank." }
-            db.collection("users").document(uid)
-                .collection("tasks").document(taskId)
-                .delete()
-                .await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, docPath)
-            Result.failure(e)
-        }
+    suspend fun deleteTask(taskId: String): Result<Unit> = try {
+        require(taskId.isNotBlank()) { "Task ID must not be blank." }
+        taskDao.deleteTaskById(taskId)
+        Result.success(Unit)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.e(TAG, "Failed to delete local task", e)
+        Result.failure(e)
     }
 }

@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Settings
@@ -40,7 +39,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -48,9 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
-import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.auth.signOutUser
 import com.example.model.TaskItem
 import com.example.voice.TtsSpeaker
 
@@ -63,13 +59,9 @@ private enum class KaryaTab(val label: String) {
 @Composable
 fun KaryaDashboardScreen(
     viewModel: KaryaViewModel,
-    userDisplayName: String?,
-    onSignedOut: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
 
     val tasksState by viewModel.tasksUiState.collectAsStateWithLifecycle()
     val pendingTasks by viewModel.pendingTasks.collectAsStateWithLifecycle()
@@ -79,6 +71,7 @@ fun KaryaDashboardScreen(
     val isThinking by viewModel.isAssistantThinking.collectAsStateWithLifecycle()
     val bannerMessage by viewModel.bannerMessage.collectAsStateWithLifecycle()
     val autoSpeakEvent by viewModel.lastSpokenAutoText.collectAsStateWithLifecycle()
+    val openVoiceAddEvent by viewModel.openVoiceAddEvent.collectAsStateWithLifecycle()
 
     val ttsSpeaker = remember(context) { TtsSpeaker(context) }
     val isSpeaking by ttsSpeaker.isSpeaking.collectAsStateWithLifecycle()
@@ -103,8 +96,16 @@ fun KaryaDashboardScreen(
     }
 
     var selectedTab by rememberSaveable { mutableStateOf(KaryaTab.RUNNING) }
-    var showAddDialog by remember { mutableStateOf(false) }
-    var taskToReschedule by remember { mutableStateOf<TaskItem?>(null) }
+    var showVoiceAddSheet by remember { mutableStateOf(false) }
+
+    LaunchedEffect(openVoiceAddEvent) {
+        if (openVoiceAddEvent != null) {
+            ttsSpeaker.stop()
+            showVoiceAddSheet = true
+            viewModel.clearOpenVoiceAddEvent()
+        }
+    }
+    var taskToEdit by remember { mutableStateOf<TaskItem?>(null) }
     var taskToConfirmComplete by remember { mutableStateOf<TaskItem?>(null) }
     var showWebhookSheet by remember { mutableStateOf(false) }
 
@@ -125,10 +126,8 @@ fun KaryaDashboardScreen(
                                 text = "Karya AI",
                                 style = MaterialTheme.typography.titleLarge
                             )
-                            val subtitle = userDisplayName?.takeIf { it.isNotBlank() }
-                                ?: "Executive Task & Audit"
                             Text(
-                                text = subtitle,
+                                text = "Standalone Task & Audit",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -152,19 +151,6 @@ fun KaryaDashboardScreen(
                                     modifier = Modifier.size(22.dp)
                                 )
                             }
-                        }
-                        IconButton(
-                            onClick = {
-                                ttsSpeaker.stop()
-                                signOutUser(credentialManager, scope, onSignedOut)
-                            },
-                            modifier = Modifier.testTag("sign_out_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Logout,
-                                contentDescription = "Sign out",
-                                modifier = Modifier.size(22.dp)
-                            )
                         }
                     }
                 )
@@ -248,14 +234,18 @@ fun KaryaDashboardScreen(
                                 chatMessages = chatMessages,
                                 isThinking = isThinking,
                                 isSpeaking = isSpeaking,
-                                onAddTaskClick = { showAddDialog = true },
+                                onAddTaskClick = {
+                                    ttsSpeaker.stop()
+                                    showVoiceAddSheet = true
+                                },
                                 onReadAloudPending = {
                                     ttsSpeaker.speak(viewModel.buildPendingBriefingText())
                                 },
                                 onStopSpeaking = { ttsSpeaker.stop() },
                                 onRequestComplete = { task -> taskToConfirmComplete = task },
                                 onConfirmCompleteFromChat = { task -> viewModel.confirmCompleteTask(task) },
-                                onRequestReschedule = { task -> taskToReschedule = task },
+                                onEditTaskName = { task -> taskToEdit = task },
+                                onRequestReschedule = { task -> taskToEdit = task },
                                 onDeleteTask = { task -> viewModel.deleteTask(task.id) },
                                 onSendAssistantMessage = { text, speakAfter ->
                                     viewModel.sendChatMessage(text, speakAfter)
@@ -278,23 +268,30 @@ fun KaryaDashboardScreen(
         }
     }
 
-    if (showAddDialog) {
-        AddTaskDialog(
-            onDismiss = { showAddDialog = false },
-            onConfirmAdd = { title, deadlineLabel, epochMs, note ->
-                showAddDialog = false
-                viewModel.addTaskFromDialog(title, deadlineLabel, epochMs, note)
-            }
+    if (showVoiceAddSheet) {
+        VoiceAddTaskSheet(
+            ttsSpeaker = ttsSpeaker,
+            onParseDeadline = { spoken -> viewModel.parseSpokenDeadline(spoken) },
+            onSaveTask = { title, deadlineLabel, epochMs, onDone ->
+                viewModel.addTaskFromVoice(title, deadlineLabel, epochMs, onDone)
+            },
+            onDismiss = { showVoiceAddSheet = false }
         )
     }
 
-    taskToReschedule?.let { target ->
-        RescheduleTaskDialog(
+    taskToEdit?.let { target ->
+        EditTaskDialog(
             task = target,
-            onDismiss = { taskToReschedule = null },
-            onConfirmReschedule = { deadlineLabel, epochMs, note ->
-                taskToReschedule = null
-                viewModel.rescheduleTaskFromDialog(target.id, deadlineLabel, epochMs, note)
+            onDismiss = { taskToEdit = null },
+            onConfirmSave = { newTitle, newDeadlineLabel, presetEpochMs, newNote ->
+                taskToEdit = null
+                viewModel.updateTaskDetails(
+                    task = target,
+                    newTitle = newTitle,
+                    newDeadlineLabel = newDeadlineLabel,
+                    presetDeadlineEpochMs = presetEpochMs,
+                    newNote = newNote
+                )
             }
         )
     }

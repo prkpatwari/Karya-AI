@@ -1,11 +1,5 @@
 package com.example.model
 
-import androidx.annotation.Keep
-import com.google.firebase.Timestamp
-import com.google.firebase.firestore.DocumentId
-import com.google.firebase.firestore.IgnoreExtraProperties
-import com.google.firebase.firestore.ServerTimestamp
-
 enum class TaskStatus(val wireValue: String) {
     PENDING("pending"),
     COMPLETED("completed");
@@ -28,20 +22,17 @@ enum class AuditSyncStatus(val wireValue: String) {
     }
 }
 
-@Keep
-@IgnoreExtraProperties
 data class TaskItem(
-    @DocumentId val id: String = "",
-    val userId: String = "",
+    val id: String = "",
     val title: String = "",
     val deadlineLabel: String = "",
     val deadlineEpochMs: Long = 0L,
     val status: String = TaskStatus.PENDING.wireValue,
     val followUpNote: String = "",
     val auditSyncStatus: String = AuditSyncStatus.NONE.wireValue,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null,
-    val completedAt: Timestamp? = null
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
+    val completedAtMs: Long? = null
 ) {
     val taskStatus: TaskStatus
         get() = TaskStatus.fromRaw(status)
@@ -49,17 +40,6 @@ data class TaskItem(
     val syncStatus: AuditSyncStatus
         get() = AuditSyncStatus.fromRaw(auditSyncStatus)
 }
-
-@Keep
-@IgnoreExtraProperties
-data class UserMeta(
-    @DocumentId val id: String = "",
-    val userId: String = "",
-    val demoSeeded: Boolean = false,
-    val preferredLanguage: String = "EN",
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
-)
 
 data class PendingCompleteConfirmation(
     val taskId: String,

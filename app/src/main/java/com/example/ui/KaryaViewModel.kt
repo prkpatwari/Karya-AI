@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.ai.AiAssistantRepository
 import com.example.ai.AssistantIntent
 import com.example.ai.AssistantTurnResult
+import com.example.ai.ParsedDeadline
 import com.example.data.GoogleCalendarAuditClient
 import com.example.data.TaskRepository
 import com.example.data.WebhookPreferencesRepository
@@ -16,8 +17,6 @@ import com.example.model.PendingCompleteConfirmation
 import com.example.model.TaskItem
 import com.example.model.TaskStatus
 import com.example.model.UiState
-import com.google.firebase.Timestamp
-import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,20 +39,15 @@ class KaryaViewModel(
     private val taskRepository: TaskRepository,
     private val aiRepository: AiAssistantRepository,
     private val webhookPrefsRepository: WebhookPreferencesRepository,
-    private val calendarAuditClient: GoogleCalendarAuditClient,
-    private val currentUserId: String
+    private val calendarAuditClient: GoogleCalendarAuditClient
 ) : ViewModel() {
 
-    val tasksUiState: StateFlow<UiState<List<TaskItem>>> = taskRepository.observeTasks(currentUserId)
+    val tasksUiState: StateFlow<UiState<List<TaskItem>>> = taskRepository.observeTasks()
         .map<List<TaskItem>, UiState<List<TaskItem>>> { UiState.Success(it) }
         .catch { error ->
-            val firestoreError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (firestoreError == null && error is CancellationException) throw error
-            val rootError = firestoreError ?: error
-            Log.w(TAG, "Error observing tasks", rootError)
-            emit(UiState.Error(rootError.message ?: "Failed to load tasks"))
+            if (error is CancellationException) throw error
+            Log.w(TAG, "Error observing local tasks", error)
+            emit(UiState.Error(error.message ?: "Failed to load tasks"))
         }
         .stateIn(
             scope = viewModelScope,
@@ -68,7 +62,7 @@ class KaryaViewModel(
                     .filter { it.taskStatus == TaskStatus.PENDING }
                     .sortedWith(
                         compareBy<TaskItem> { it.deadlineEpochMs }
-                            .thenBy { it.createdAt ?: Timestamp(0, 0) }
+                            .thenBy { it.createdAtMs }
                     )
                 else -> emptyList()
             }
@@ -84,7 +78,7 @@ class KaryaViewModel(
             when (state) {
                 is UiState.Success -> state.data
                     .filter { it.taskStatus == TaskStatus.COMPLETED }
-                    .sortedByDescending { it.completedAt ?: it.updatedAt ?: Timestamp(0, 0) }
+                    .sortedByDescending { it.completedAtMs ?: it.updatedAtMs }
                 else -> emptyList()
             }
         }
@@ -124,10 +118,13 @@ class KaryaViewModel(
     private val _lastSpokenAutoText = MutableStateFlow<Pair<String, String>?>(null)
     val lastSpokenAutoText: StateFlow<Pair<String, String>?> = _lastSpokenAutoText.asStateFlow()
 
+    private val _openVoiceAddEvent = MutableStateFlow<Long?>(null)
+    val openVoiceAddEvent: StateFlow<Long?> = _openVoiceAddEvent.asStateFlow()
+
     init {
         viewModelScope.launch {
-            taskRepository.ensureDemoTasksSeeded(currentUserId).onFailure { err ->
-                Log.w(TAG, "Demo seeding check failed", err)
+            taskRepository.ensureDemoTasksSeeded().onFailure { err ->
+                Log.w(TAG, "Initial demo seeding check failed", err)
             }
             // Wait for initial task snapshot and greet with default briefing of uncompleted tasks
             val firstSuccess = tasksUiState.filterIsInstance<UiState.Success<List<TaskItem>>>().first()
@@ -135,7 +132,7 @@ class KaryaViewModel(
                 .filter { it.taskStatus == TaskStatus.PENDING }
                 .sortedWith(
                     compareBy<TaskItem> { it.deadlineEpochMs }
-                        .thenBy { it.createdAt ?: Timestamp(0, 0) }
+                        .thenBy { it.createdAtMs }
                 )
             if (_chatMessages.value.size == 1 && _chatMessages.value.first().id == "welcome_1") {
                 _chatMessages.value = listOf(
@@ -161,6 +158,10 @@ class KaryaViewModel(
         _lastSpokenAutoText.value = null
     }
 
+    fun clearOpenVoiceAddEvent() {
+        _openVoiceAddEvent.value = null
+    }
+
     fun saveWebhookSettings(url: String, secretToken: String) {
         viewModelScope.launch {
             webhookPrefsRepository.saveSettings(url, secretToken)
@@ -176,7 +177,6 @@ class KaryaViewModel(
     ) {
         viewModelScope.launch {
             val result = taskRepository.createTask(
-                userId = currentUserId,
                 title = title,
                 deadlineLabel = deadlineLabel,
                 deadlineEpochMs = deadlineEpochMs,
@@ -190,21 +190,109 @@ class KaryaViewModel(
         }
     }
 
+    suspend fun parseSpokenDeadline(spokenText: String): ParsedDeadline =
+        aiRepository.parseDeadlineFromSpeech(spokenText)
+
+    fun addTaskFromVoice(
+        title: String,
+        deadlineLabel: String,
+        deadlineEpochMs: Long,
+        onSaved: (Result<String>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val result = taskRepository.createTask(
+                title = title,
+                deadlineLabel = deadlineLabel,
+                deadlineEpochMs = deadlineEpochMs
+            )
+            result.onSuccess {
+                val msg = "Added '$title' with deadline $deadlineLabel."
+                _bannerMessage.value = msg
+                appendAssistantMessage(msg)
+            }.onFailure { err ->
+                _bannerMessage.value = err.localizedMessage ?: "Could not create task."
+            }
+            onSaved(result)
+        }
+    }
+
+    fun updateTaskTitle(taskId: String, newTitle: String) {
+        viewModelScope.launch {
+            val clean = newTitle.trim()
+            if (clean.isEmpty()) return@launch
+            taskRepository.updateTaskTitle(taskId = taskId, newTitle = clean)
+                .onSuccess {
+                    _bannerMessage.value = "Updated task name to '$clean'."
+                }
+                .onFailure { err ->
+                    _bannerMessage.value = err.localizedMessage ?: "Could not update task name."
+                }
+        }
+    }
+
+    fun updateTaskDetails(
+        task: TaskItem,
+        newTitle: String,
+        newDeadlineLabel: String,
+        presetDeadlineEpochMs: Long?,
+        newNote: String
+    ) {
+        viewModelScope.launch {
+            val cleanTitle = newTitle.trim()
+            val cleanDeadline = newDeadlineLabel.trim()
+            if (cleanTitle.isEmpty() || cleanDeadline.isEmpty()) return@launch
+
+            val deadlineChanged = cleanDeadline != task.deadlineLabel.trim()
+            val finalDeadlineLabel: String
+            val finalEpochMs: Long
+            when {
+                presetDeadlineEpochMs != null -> {
+                    finalDeadlineLabel = cleanDeadline
+                    finalEpochMs = presetDeadlineEpochMs
+                }
+                deadlineChanged -> {
+                    val parsed = aiRepository.parseDeadlineFromSpeech(cleanDeadline)
+                    finalDeadlineLabel = parsed.deadlineLabel
+                    finalEpochMs = parsed.deadlineEpochMs
+                }
+                else -> {
+                    finalDeadlineLabel = task.deadlineLabel
+                    finalEpochMs = task.deadlineEpochMs
+                }
+            }
+
+            taskRepository.updateTaskDetails(
+                taskId = task.id,
+                title = cleanTitle,
+                deadlineLabel = finalDeadlineLabel,
+                deadlineEpochMs = finalEpochMs,
+                followUpNote = newNote
+            ).onSuccess {
+                _bannerMessage.value = "Updated '$cleanTitle' ($finalDeadlineLabel)."
+            }.onFailure { err ->
+                _bannerMessage.value = err.localizedMessage ?: "Could not update task."
+            }
+        }
+    }
+
     fun rescheduleTaskFromDialog(
         taskId: String,
         deadlineLabel: String,
         deadlineEpochMs: Long,
-        followUpNote: String?
+        followUpNote: String?,
+        newTitle: String? = null
     ) {
         viewModelScope.launch {
+            if (!newTitle.isNullOrBlank()) {
+                taskRepository.updateTaskTitle(taskId, newTitle.trim())
+            }
             taskRepository.rescheduleTask(
-                userId = currentUserId,
                 taskId = taskId,
                 deadlineLabel = deadlineLabel,
                 deadlineEpochMs = deadlineEpochMs,
                 followUpNote = followUpNote
             ).onSuccess {
-                _bannerMessage.value = "Rescheduled deadline to $deadlineLabel."
+                _bannerMessage.value = "Updated task deadline to $deadlineLabel."
             }.onFailure { err ->
                 _bannerMessage.value = err.localizedMessage ?: "Could not reschedule task."
             }
@@ -220,7 +308,6 @@ class KaryaViewModel(
             val settings = webhookSettings.value
             val auditResult = calendarAuditClient.logCompletedTaskToCalendar(task, settings)
             val result = taskRepository.markTaskCompleted(
-                userId = currentUserId,
                 taskId = task.id,
                 auditSyncStatus = auditResult.syncStatus,
                 followUpNote = followUpNote
@@ -249,7 +336,6 @@ class KaryaViewModel(
             }
             val auditResult = calendarAuditClient.logCompletedTaskToCalendar(task, settings)
             taskRepository.updateAuditSyncStatus(
-                userId = currentUserId,
                 taskId = task.id,
                 auditSyncStatus = auditResult.syncStatus
             ).onSuccess {
@@ -262,7 +348,7 @@ class KaryaViewModel(
 
     fun deleteTask(taskId: String) {
         viewModelScope.launch {
-            taskRepository.deleteTask(currentUserId, taskId).onFailure { err ->
+            taskRepository.deleteTask(taskId).onFailure { err ->
                 _bannerMessage.value = err.localizedMessage ?: "Could not delete task."
             }
         }
@@ -271,6 +357,12 @@ class KaryaViewModel(
     fun sendChatMessage(rawInput: String, speakReplyAfter: Boolean = false) {
         val text = rawInput.trim()
         if (text.isEmpty() || _isAssistantThinking.value) return
+
+        val normalized = text.lowercase().replace(Regex("[^a-z\\s]"), "").trim()
+        if (normalized in setOf("add task", "add a task", "new task", "add", "create task", "create a task")) {
+            _openVoiceAddEvent.value = System.currentTimeMillis()
+            return
+        }
 
         val userMsg = ChatMessage(
             id = UUID.randomUUID().toString(),
@@ -351,7 +443,6 @@ class KaryaViewModel(
                     val deadlineEpochMs = System.currentTimeMillis() +
                         TimeUnit.MINUTES.toMillis((hours * 60.0).toLong().coerceAtLeast(15L))
                     taskRepository.createTask(
-                        userId = currentUserId,
                         title = title,
                         deadlineLabel = deadline,
                         deadlineEpochMs = deadlineEpochMs
@@ -368,7 +459,10 @@ class KaryaViewModel(
 
             AssistantIntent.READ_TASKS -> {
                 _pendingConfirmation.value = null
-                appendAssistantMessage(aiResult.replyText, speakReplyAfter = speakReplyAfter)
+                appendAssistantMessage(
+                    buildDefaultBriefingText(pending),
+                    speakReplyAfter = speakReplyAfter
+                )
             }
 
             AssistantIntent.REQUEST_COMPLETE_CONFIRMATION -> {
@@ -437,7 +531,6 @@ class KaryaViewModel(
                     val deadlineEpochMs = System.currentTimeMillis() +
                         TimeUnit.MINUTES.toMillis((hours * 60.0).toLong().coerceAtLeast(15L))
                     taskRepository.rescheduleTask(
-                        userId = currentUserId,
                         taskId = matchedTask.id,
                         deadlineLabel = newDeadline,
                         deadlineEpochMs = deadlineEpochMs,
@@ -469,7 +562,7 @@ class KaryaViewModel(
                     }
                     appendAssistantMessage(msg, speakReplyAfter = speakReplyAfter)
                 } else {
-                    taskRepository.deleteTask(currentUserId, matchedTask.id)
+                    taskRepository.deleteTask(matchedTask.id)
                         .onSuccess {
                             if (_pendingConfirmation.value?.taskId == matchedTask.id) {
                                 _pendingConfirmation.value = null
@@ -496,13 +589,14 @@ class KaryaViewModel(
 
     private fun buildDefaultBriefingText(pending: List<TaskItem>): String {
         if (pending.isEmpty()) {
-            return "No pending tasks right now. Would you like to add a new task?"
+            return "No pending tasks right now."
         }
         val count = pending.size
+        val noun = if (count == 1) "task" else "tasks"
         val items = pending.mapIndexed { idx, task ->
             "${idx + 1}. ${task.title} (${task.deadlineLabel})"
         }.joinToString(", ")
-        return "You have $count pending tasks not yet completed: $items. Would you like to add a task, update one, or delete one?"
+        return "You have $count pending $noun not yet completed: $items."
     }
 
     private fun findMatchingTask(targetId: String?, pending: List<TaskItem>): TaskItem? {
