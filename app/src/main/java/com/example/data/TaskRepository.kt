@@ -5,7 +5,9 @@ import android.util.Log
 import com.example.data.local.TaskDao
 import com.example.data.local.TaskEntity
 import com.example.model.AuditSyncStatus
+import com.example.model.ImportedTaskDraft
 import com.example.model.TaskItem
+import com.example.model.TaskRecurrence
 import com.example.model.TaskStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -31,6 +33,9 @@ class TaskRepository(
             entities.map { it.toDomain() }
         }
 
+    suspend fun getTaskById(taskId: String): TaskItem? =
+        taskDao.getTaskById(taskId)?.toDomain()
+
     suspend fun ensureDemoTasksSeeded(): Result<Unit> = try {
         val alreadySeeded = prefs.getBoolean(KEY_DEMO_SEEDED, false)
         if (!alreadySeeded) {
@@ -45,7 +50,8 @@ class TaskRepository(
                         status = TaskStatus.PENDING.wireValue,
                         auditSyncStatus = AuditSyncStatus.NONE.wireValue,
                         createdAtMs = now,
-                        updatedAtMs = now
+                        updatedAtMs = now,
+                        recurrence = TaskRecurrence.REPEAT.wireValue
                     ),
                     TaskEntity(
                         id = UUID.randomUUID().toString(),
@@ -55,7 +61,8 @@ class TaskRepository(
                         status = TaskStatus.PENDING.wireValue,
                         auditSyncStatus = AuditSyncStatus.NONE.wireValue,
                         createdAtMs = now + 1L,
-                        updatedAtMs = now + 1L
+                        updatedAtMs = now + 1L,
+                        recurrence = TaskRecurrence.SINGLE.wireValue
                     ),
                     TaskEntity(
                         id = UUID.randomUUID().toString(),
@@ -65,7 +72,8 @@ class TaskRepository(
                         status = TaskStatus.PENDING.wireValue,
                         auditSyncStatus = AuditSyncStatus.NONE.wireValue,
                         createdAtMs = now + 2L,
-                        updatedAtMs = now + 2L
+                        updatedAtMs = now + 2L,
+                        recurrence = TaskRecurrence.REPEAT.wireValue
                     )
                 )
                 taskDao.insertTasks(demoEntities)
@@ -84,8 +92,9 @@ class TaskRepository(
         title: String,
         deadlineLabel: String,
         deadlineEpochMs: Long,
+        recurrence: TaskRecurrence = TaskRecurrence.SINGLE,
         followUpNote: String? = null
-    ): Result<String> = try {
+    ): Result<TaskItem> = try {
         val cleanTitle = title.trim().take(200)
         val cleanDeadline = deadlineLabel.trim().take(120)
         require(cleanTitle.isNotEmpty()) { "Task title must not be blank." }
@@ -103,14 +112,43 @@ class TaskRepository(
             auditSyncStatus = AuditSyncStatus.NONE.wireValue,
             createdAtMs = now,
             updatedAtMs = now,
-            completedAtMs = null
+            completedAtMs = null,
+            recurrence = recurrence.wireValue,
+            lastCompletedDate = null
         )
         taskDao.insertTask(entity)
-        Result.success(id)
+        Result.success(entity.toDomain())
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
         Log.e(TAG, "Failed to create local task", e)
+        Result.failure(e)
+    }
+
+    suspend fun importTasks(drafts: List<ImportedTaskDraft>): Result<List<TaskItem>> = try {
+        val now = System.currentTimeMillis()
+        val entities = drafts.mapIndexed { idx, draft ->
+            TaskEntity(
+                id = UUID.randomUUID().toString(),
+                title = draft.title.trim().take(200),
+                deadlineLabel = draft.deadlineLabel.trim().take(120),
+                deadlineEpochMs = draft.deadlineEpochMs.coerceIn(0L, 4102444800000L),
+                status = TaskStatus.PENDING.wireValue,
+                followUpNote = draft.followUpNote.trim().take(500),
+                auditSyncStatus = AuditSyncStatus.NONE.wireValue,
+                createdAtMs = now + idx,
+                updatedAtMs = now + idx,
+                completedAtMs = null,
+                recurrence = draft.recurrence.wireValue,
+                lastCompletedDate = null
+            )
+        }
+        taskDao.insertTasks(entities)
+        Result.success(entities.map { it.toDomain() })
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.e(TAG, "Failed to import local tasks", e)
         Result.failure(e)
     }
 
@@ -165,8 +203,9 @@ class TaskRepository(
         title: String,
         deadlineLabel: String,
         deadlineEpochMs: Long,
-        followUpNote: String
-    ): Result<Unit> = try {
+        followUpNote: String,
+        recurrence: TaskRecurrence
+    ): Result<TaskItem?> = try {
         require(taskId.isNotBlank()) { "Task ID must not be blank." }
         val cleanTitle = title.trim().take(200)
         val cleanDeadline = deadlineLabel.trim().take(120)
@@ -178,9 +217,10 @@ class TaskRepository(
             deadlineLabel = cleanDeadline,
             deadlineEpochMs = deadlineEpochMs.coerceIn(0L, 4102444800000L),
             followUpNote = followUpNote.trim().take(500),
+            recurrence = recurrence.wireValue,
             updatedAtMs = System.currentTimeMillis()
         )
-        Result.success(Unit)
+        Result.success(taskDao.getTaskById(taskId)?.toDomain())
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
@@ -216,6 +256,51 @@ class TaskRepository(
         Result.failure(e)
     }
 
+    /**
+     * Completes a repeating task for today: logs an immutable snapshot entry in Audit History
+     * while keeping the recurring template pending so it reappears on the next working day.
+     */
+    suspend fun markRepeatTaskCompletedForDate(
+        task: TaskItem,
+        completedDateIso: String,
+        auditSyncStatus: AuditSyncStatus,
+        followUpNote: String? = null
+    ): Result<Unit> = try {
+        val now = System.currentTimeMillis()
+        val safeSyncStatus = when (auditSyncStatus) {
+            AuditSyncStatus.NONE -> AuditSyncStatus.LOCAL_ONLY
+            else -> auditSyncStatus
+        }
+        val auditSnapshot = TaskEntity(
+            id = UUID.randomUUID().toString(),
+            title = task.title,
+            deadlineLabel = "${task.deadlineLabel} · $completedDateIso",
+            deadlineEpochMs = task.deadlineEpochMs,
+            status = TaskStatus.COMPLETED.wireValue,
+            followUpNote = followUpNote?.trim()?.take(500)?.takeIf { it.isNotEmpty() }
+                ?: task.followUpNote.ifBlank { "Repeating task completed for $completedDateIso" },
+            auditSyncStatus = safeSyncStatus.wireValue,
+            createdAtMs = now,
+            updatedAtMs = now,
+            completedAtMs = now,
+            recurrence = TaskRecurrence.REPEAT.wireValue,
+            lastCompletedDate = completedDateIso
+        )
+        taskDao.insertTask(auditSnapshot)
+        taskDao.markRepeatCompletedForDate(
+            taskId = task.id,
+            completedDateIso = completedDateIso,
+            auditSyncStatus = safeSyncStatus.wireValue,
+            updatedAtMs = now
+        )
+        Result.success(Unit)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.e(TAG, "Failed to mark repeat task completed", e)
+        Result.failure(e)
+    }
+
     suspend fun updateAuditSyncStatus(
         taskId: String,
         auditSyncStatus: AuditSyncStatus
@@ -223,6 +308,7 @@ class TaskRepository(
         require(taskId.isNotBlank()) { "Task ID must not be blank." }
         val safeStatus = when (auditSyncStatus) {
             AuditSyncStatus.SYNCED -> AuditSyncStatus.SYNCED
+            AuditSyncStatus.LOCAL_ONLY -> AuditSyncStatus.LOCAL_ONLY
             else -> AuditSyncStatus.FAILED
         }
         taskDao.updateAuditSyncStatus(

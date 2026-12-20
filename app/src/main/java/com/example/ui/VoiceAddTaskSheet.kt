@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -77,6 +78,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.ai.ParsedDeadline
+import com.example.model.TaskRecurrence
 import com.example.voice.SpeechDictationController
 import com.example.voice.TtsSpeaker
 import kotlinx.coroutines.delay
@@ -85,6 +87,7 @@ import java.util.concurrent.TimeUnit
 
 private enum class VoiceAddStep {
     TASK_NAME,
+    TASK_TYPE,
     DEADLINE,
     PARSING_DEADLINE,
     SAVING,
@@ -108,7 +111,13 @@ private val QUICK_DEADLINES = listOf(
 fun VoiceAddTaskSheet(
     ttsSpeaker: TtsSpeaker,
     onParseDeadline: suspend (String) -> ParsedDeadline,
-    onSaveTask: (title: String, deadlineLabel: String, deadlineEpochMs: Long, onDone: (Result<String>) -> Unit) -> Unit,
+    onSaveTask: (
+        title: String,
+        deadlineLabel: String,
+        deadlineEpochMs: Long,
+        recurrence: TaskRecurrence,
+        onDone: (Result<String>) -> Unit
+    ) -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -117,6 +126,7 @@ fun VoiceAddTaskSheet(
 
     var step by remember { mutableStateOf(VoiceAddStep.TASK_NAME) }
     var taskTitle by remember { mutableStateOf("") }
+    var taskRecurrence by remember { mutableStateOf(TaskRecurrence.SINGLE) }
     var deadlineText by remember { mutableStateOf("") }
     var savedDeadlineLabel by remember { mutableStateOf("") }
     var partialSpeech by remember { mutableStateOf("") }
@@ -211,7 +221,7 @@ fun VoiceAddTaskSheet(
         isAssistantSpeaking = true
         ttsSpeaker.speak(prompt) {
             isAssistantSpeaking = false
-            if (step == VoiceAddStep.TASK_NAME || step == VoiceAddStep.DEADLINE) {
+            if (step == VoiceAddStep.TASK_NAME || step == VoiceAddStep.TASK_TYPE || step == VoiceAddStep.DEADLINE) {
                 startListeningIfAllowed()
             }
         }
@@ -232,11 +242,16 @@ fun VoiceAddTaskSheet(
     fun finalizeSave(title: String, deadlineLabel: String, deadlineEpochMs: Long) {
         step = VoiceAddStep.SAVING
         statusText = "Saving '$title'..."
-        onSaveTask(title, deadlineLabel, deadlineEpochMs) { result ->
+        onSaveTask(title, deadlineLabel, deadlineEpochMs, taskRecurrence) { result ->
             result.onSuccess {
                 savedDeadlineLabel = deadlineLabel
                 step = VoiceAddStep.SAVED
-                val confirmPrompt = "Added $title with deadline $deadlineLabel."
+                val typeText = if (taskRecurrence == TaskRecurrence.REPEAT) {
+                    "repeating on working days"
+                } else {
+                    "single task"
+                }
+                val confirmPrompt = "Added $title as a $typeText with deadline $deadlineLabel."
                 statusText = confirmPrompt
                 isAssistantSpeaking = true
                 ttsSpeaker.speak(confirmPrompt) {
@@ -279,7 +294,26 @@ fun VoiceAddTaskSheet(
                     val cleaned = spoken.trim().take(200)
                     if (cleaned.isNotEmpty()) {
                         taskTitle = cleaned
-                        step = VoiceAddStep.DEADLINE
+                        step = VoiceAddStep.TASK_TYPE
+                    }
+                }
+
+                VoiceAddStep.TASK_TYPE -> {
+                    val lower = spoken.trim().lowercase()
+                    when {
+                        "repeat" in lower || "daily" in lower || "recurr" in lower ||
+                            "every day" in lower || "working" in lower -> {
+                            taskRecurrence = TaskRecurrence.REPEAT
+                            step = VoiceAddStep.DEADLINE
+                        }
+                        "single" in lower || "once" in lower || "one time" in lower ||
+                            "onetime" in lower || lower == "no" -> {
+                            taskRecurrence = TaskRecurrence.SINGLE
+                            step = VoiceAddStep.DEADLINE
+                        }
+                        else -> {
+                            errorNotice = "Please say 'repeat' or 'single', or tap a button below."
+                        }
                     }
                 }
 
@@ -310,11 +344,17 @@ fun VoiceAddTaskSheet(
         }
     }
 
-    // Automatically speak deadline prompt & listen after task name is recorded.
+    // Automatically speak task-type & deadline prompts sequentially.
     LaunchedEffect(step) {
         when (step) {
+            VoiceAddStep.TASK_TYPE -> {
+                val prompt = "Got it, ${taskTitle.trim()}. Is this a single task or a repeat task?"
+                askAndListen(prompt)
+            }
+
             VoiceAddStep.DEADLINE -> {
-                val prompt = "Got it, ${taskTitle.trim()}. What is the deadline?"
+                val modeLabel = if (taskRecurrence == TaskRecurrence.REPEAT) "repeating task" else "single task"
+                val prompt = "Saved as a $modeLabel. What is the deadline?"
                 askAndListen(prompt)
             }
 
@@ -364,7 +404,7 @@ fun VoiceAddTaskSheet(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Speak task name, then speak deadline",
+                        text = "Speak task name, repeat or single, then deadline",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -392,7 +432,7 @@ fun VoiceAddTaskSheet(
                 isSpeaking = isAssistantSpeaking,
                 onMicClick = {
                     when (step) {
-                        VoiceAddStep.TASK_NAME, VoiceAddStep.DEADLINE -> {
+                        VoiceAddStep.TASK_NAME, VoiceAddStep.TASK_TYPE, VoiceAddStep.DEADLINE -> {
                             val granted = ContextCompat.checkSelfPermission(
                                 context,
                                 Manifest.permission.RECORD_AUDIO
@@ -418,10 +458,10 @@ fun VoiceAddTaskSheet(
                     step == VoiceAddStep.SAVED -> "Task saved with deadline"
                     !micPermissionChecked -> "Allow microphone to speak your task"
                     isListening && partialSpeech.isNotBlank() -> "\"$partialSpeech\""
-                    isListening -> if (step == VoiceAddStep.TASK_NAME) {
-                        "Listening for task name..."
-                    } else {
-                        "Listening for deadline..."
+                    isListening -> when (step) {
+                        VoiceAddStep.TASK_NAME -> "Listening for task name..."
+                        VoiceAddStep.TASK_TYPE -> "Say 'Single' or 'Repeat'..."
+                        else -> "Listening for deadline..."
                     }
                     else -> statusText
                 },
@@ -456,7 +496,11 @@ fun VoiceAddTaskSheet(
                                 verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 Text(
-                                    text = "RECORDED TASK",
+                                    text = if (step == VoiceAddStep.TASK_TYPE) {
+                                        "RECORDED TASK"
+                                    } else {
+                                        "RECORDED TASK · ${taskRecurrence.displayLabel.uppercase()}"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary
                                 )
@@ -467,7 +511,7 @@ fun VoiceAddTaskSheet(
                                     color = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
                             }
-                            if (step == VoiceAddStep.DEADLINE) {
+                            if (step == VoiceAddStep.TASK_TYPE || step == VoiceAddStep.DEADLINE) {
                                 IconButton(
                                     onClick = {
                                         stopAllVoice()
@@ -523,14 +567,14 @@ fun VoiceAddTaskSheet(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onErrorContainer
                         )
-                        if (showSystemVoiceFallback && (step == VoiceAddStep.TASK_NAME || step == VoiceAddStep.DEADLINE)) {
+                        if (showSystemVoiceFallback && (step == VoiceAddStep.TASK_NAME || step == VoiceAddStep.TASK_TYPE || step == VoiceAddStep.DEADLINE)) {
                             TextButton(
                                 onClick = {
                                     stopAllVoice()
-                                    val prompt = if (step == VoiceAddStep.TASK_NAME) {
-                                        "Speak your task name"
-                                    } else {
-                                        "Speak deadline for ${taskTitle.trim()}"
+                                    val prompt = when (step) {
+                                        VoiceAddStep.TASK_NAME -> "Speak your task name"
+                                        VoiceAddStep.TASK_TYPE -> "Say single or repeat"
+                                        else -> "Speak deadline for ${taskTitle.trim()}"
                                     }
                                     launchSystemVoicePrompt(prompt)
                                 },
@@ -564,7 +608,7 @@ fun VoiceAddTaskSheet(
                             onNext = {
                                 if (taskTitle.isNotBlank()) {
                                     stopAllVoice()
-                                    step = VoiceAddStep.DEADLINE
+                                    step = VoiceAddStep.TASK_TYPE
                                 }
                             }
                         ),
@@ -608,7 +652,7 @@ fun VoiceAddTaskSheet(
                         Button(
                             onClick = {
                                 stopAllVoice()
-                                step = VoiceAddStep.DEADLINE
+                                step = VoiceAddStep.TASK_TYPE
                             },
                             enabled = taskTitle.isNotBlank(),
                             shape = RoundedCornerShape(12.dp),
@@ -617,8 +661,73 @@ fun VoiceAddTaskSheet(
                                 .height(48.dp)
                                 .testTag("voice_add_next_button")
                         ) {
-                            Text("Next: Deadline")
+                            Text("Next: Type")
                         }
+                    }
+                }
+
+                VoiceAddStep.TASK_TYPE -> {
+                    Text(
+                        text = "Repeating tasks appear on working days only (skips Sundays, 2nd & 4th Saturdays, and public holidays).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                stopAllVoice()
+                                taskRecurrence = TaskRecurrence.SINGLE
+                                step = VoiceAddStep.DEADLINE
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(52.dp)
+                                .testTag("voice_add_single_button")
+                        ) {
+                            Text("Single Task")
+                        }
+
+                        Button(
+                            onClick = {
+                                stopAllVoice()
+                                taskRecurrence = TaskRecurrence.REPEAT
+                                step = VoiceAddStep.DEADLINE
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(52.dp)
+                                .testTag("voice_add_repeat_type_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Repeat,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Repeat")
+                        }
+                    }
+
+                    TextButton(
+                        onClick = {
+                            askAndListen("Is ${taskTitle.trim()} a single task or a repeat task?")
+                        },
+                        modifier = Modifier.height(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Mic,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(if (isListening) "Listening..." else "Speak Single or Repeat")
                     }
                 }
 
@@ -767,19 +876,26 @@ fun VoiceAddTaskSheet(
 @Composable
 private fun StepProgressRow(currentStep: VoiceAddStep) {
     val taskDone = currentStep != VoiceAddStep.TASK_NAME
+    val typeDone = currentStep != VoiceAddStep.TASK_NAME && currentStep != VoiceAddStep.TASK_TYPE
     val deadlineDone = currentStep == VoiceAddStep.SAVED
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         StepPill(
-            label = "1. Task Name",
+            label = "1. Task",
             active = currentStep == VoiceAddStep.TASK_NAME,
             done = taskDone,
             modifier = Modifier.weight(1f)
         )
         StepPill(
-            label = "2. Deadline",
+            label = "2. Type",
+            active = currentStep == VoiceAddStep.TASK_TYPE,
+            done = typeDone,
+            modifier = Modifier.weight(1f)
+        )
+        StepPill(
+            label = "3. Deadline",
             active = currentStep == VoiceAddStep.DEADLINE ||
                 currentStep == VoiceAddStep.PARSING_DEADLINE ||
                 currentStep == VoiceAddStep.SAVING,
@@ -787,7 +903,7 @@ private fun StepProgressRow(currentStep: VoiceAddStep) {
             modifier = Modifier.weight(1f)
         )
         StepPill(
-            label = "3. Saved",
+            label = "4. Saved",
             active = currentStep == VoiceAddStep.SAVED,
             done = currentStep == VoiceAddStep.SAVED,
             modifier = Modifier.weight(1f)
@@ -889,7 +1005,9 @@ private fun VoiceStatusOrb(
             )
         }
 
-        val interactive = step == VoiceAddStep.TASK_NAME || step == VoiceAddStep.DEADLINE
+        val interactive = step == VoiceAddStep.TASK_NAME ||
+            step == VoiceAddStep.TASK_TYPE ||
+            step == VoiceAddStep.DEADLINE
         IconButton(
             onClick = onMicClick,
             enabled = interactive,

@@ -70,7 +70,8 @@ data class AssistantTurnResult(
     val deadlineText: String? = null,
     val deadlineHoursFromNow: Double? = null,
     val targetTaskId: String? = null,
-    val followUpNote: String? = null
+    val followUpNote: String? = null,
+    val recurrence: String? = null
 )
 
 data class ParsedDeadline(
@@ -107,6 +108,10 @@ class AiAssistantRepository {
             "followUpNote" to Schema.string(
                 description = "Short follow-up or reschedule note for RESCHEDULE_TASK",
                 nullable = true
+            ),
+            "recurrence" to Schema.string(
+                description = "Either 'single' or 'repeat' (working days excluding Sundays, 2nd/4th Saturdays, and public holidays)",
+                nullable = true
             )
         ),
         optionalProperties = listOf(
@@ -114,7 +119,8 @@ class AiAssistantRepository {
             "deadlineText",
             "deadlineHoursFromNow",
             "targetTaskId",
-            "followUpNote"
+            "followUpNote",
+            "recurrence"
         )
     )
 
@@ -126,11 +132,11 @@ class AiAssistantRepository {
 
             CORE COMMANDS & TRIGGERS (Voice or Text):
             1. ADD TASK ("add task", "new task", "add", "remind me"):
-               - Both taskTitle AND deadlineText are required.
-               - If either taskTitle or deadlineText is missing, return intent ASK_CLARIFICATION and reply:
+               - taskTitle, deadlineText, and recurrence ("single" or "repeat") are required.
+               - If taskTitle or deadlineText is missing, return intent ASK_CLARIFICATION and reply:
                  "Which task should I add, and what is the deadline?"
-               - Once both are provided (either in one message or across recent turns), return intent ADD_TASK with taskTitle, deadlineText, deadlineHoursFromNow, and confirm:
-                 "Added '[Task]' with deadline [Deadline]."
+               - If recurrence is not specified yet, ask whether it is a single task or a repeat task (appears on working days only, skipping Sundays, 2nd/4th Saturdays, and public holidays).
+               - Once provided (in one message or across turns), return intent ADD_TASK with taskTitle, deadlineText, deadlineHoursFromNow, recurrence ('single' or 'repeat'), and confirm concisely.
 
             2. READ TASKS ("read task", "read tasks", "read", "pending tasks", "what is pending"):
                - Return intent READ_TASKS.
@@ -521,6 +527,7 @@ class AiAssistantRepository {
         }
         val targetTaskId = json.optNullableString("targetTaskId")
         val followUpNote = json.optNullableString("followUpNote")
+        val recurrence = json.optNullableString("recurrence")
 
         return AssistantTurnResult(
             intent = intent,
@@ -529,7 +536,8 @@ class AiAssistantRepository {
             deadlineText = deadlineText,
             deadlineHoursFromNow = deadlineHours,
             targetTaskId = targetTaskId,
-            followUpNote = followUpNote
+            followUpNote = followUpNote,
+            recurrence = recurrence
         )
     }
 

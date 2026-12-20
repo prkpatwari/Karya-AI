@@ -7,16 +7,22 @@ import com.example.ai.AiAssistantRepository
 import com.example.ai.AssistantIntent
 import com.example.ai.AssistantTurnResult
 import com.example.ai.ParsedDeadline
+import com.example.data.CalendarSyncAction
 import com.example.data.GoogleCalendarAuditClient
+import com.example.data.HolidayPreferencesRepository
 import com.example.data.TaskRepository
 import com.example.data.WebhookPreferencesRepository
 import com.example.data.WebhookSettings
 import com.example.model.AuditSyncStatus
 import com.example.model.ChatMessage
+import com.example.model.ImportedTaskDraft
 import com.example.model.PendingCompleteConfirmation
+import com.example.model.PublicHoliday
 import com.example.model.TaskItem
+import com.example.model.TaskRecurrence
 import com.example.model.TaskStatus
 import com.example.model.UiState
+import com.example.util.WorkingDayCalendar
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,6 +30,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -39,8 +46,11 @@ class KaryaViewModel(
     private val taskRepository: TaskRepository,
     private val aiRepository: AiAssistantRepository,
     private val webhookPrefsRepository: WebhookPreferencesRepository,
+    private val holidayPrefsRepository: HolidayPreferencesRepository,
     private val calendarAuditClient: GoogleCalendarAuditClient
 ) : ViewModel() {
+
+    val publicHolidays: StateFlow<List<PublicHoliday>> = holidayPrefsRepository.holidaysFlow
 
     val tasksUiState: StateFlow<UiState<List<TaskItem>>> = taskRepository.observeTasks()
         .map<List<TaskItem>, UiState<List<TaskItem>>> { UiState.Success(it) }
@@ -55,23 +65,76 @@ class KaryaViewModel(
             initialValue = UiState.Loading
         )
 
-    val pendingTasks: StateFlow<List<TaskItem>> = tasksUiState
-        .map { state ->
-            when (state) {
-                is UiState.Success -> state.data
-                    .filter { it.taskStatus == TaskStatus.PENDING }
+    val todayNonWorkingReason: StateFlow<String?> = publicHolidays
+        .map { WorkingDayCalendar.todayNonWorkingReason(it) }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = WorkingDayCalendar.todayNonWorkingReason(holidayPrefsRepository.holidaysFlow.value)
+        )
+
+    val nextWorkingDayLabel: StateFlow<String> = publicHolidays
+        .map { WorkingDayCalendar.nextWorkingDayLabel(it) }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = WorkingDayCalendar.nextWorkingDayLabel(holidayPrefsRepository.holidaysFlow.value)
+        )
+
+    /**
+     * Pending tasks visible today:
+     * - Single tasks are always shown until completed.
+     * - Repeat tasks appear ONLY on working days (never on Sundays, 2nd/4th Saturdays,
+     *   or Public Holidays) and disappear for the rest of the day once completed today,
+     *   reappearing automatically on the next working day.
+     */
+    val pendingTasks: StateFlow<List<TaskItem>> = combine(
+        tasksUiState,
+        publicHolidays
+    ) { state, holidays ->
+        when (state) {
+            is UiState.Success -> {
+                val isWorkingToday = WorkingDayCalendar.isTodayWorkingDay(holidays)
+                val todayIso = WorkingDayCalendar.toIsoDate()
+                state.data
+                    .filter { task ->
+                        task.taskStatus == TaskStatus.PENDING &&
+                            (!task.isRepeating || (isWorkingToday && task.lastCompletedDate != todayIso))
+                    }
                     .sortedWith(
                         compareBy<TaskItem> { it.deadlineEpochMs }
                             .thenBy { it.createdAtMs }
                     )
-                else -> emptyList()
             }
+            else -> emptyList()
         }
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
-            initialValue = emptyList()
-        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = emptyList()
+    )
+
+    val hiddenRepeatTasksCount: StateFlow<Int> = combine(
+        tasksUiState,
+        publicHolidays
+    ) { state, holidays ->
+        when (state) {
+            is UiState.Success -> {
+                val isWorkingToday = WorkingDayCalendar.isTodayWorkingDay(holidays)
+                val todayIso = WorkingDayCalendar.toIsoDate()
+                state.data.count { task ->
+                    task.taskStatus == TaskStatus.PENDING &&
+                        task.isRepeating &&
+                        (!isWorkingToday || task.lastCompletedDate == todayIso)
+                }
+            }
+            else -> 0
+        }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = 0
+    )
 
     val completedTasks: StateFlow<List<TaskItem>> = tasksUiState
         .map { state ->
@@ -109,6 +172,9 @@ class KaryaViewModel(
     private val _isAssistantThinking = MutableStateFlow(false)
     val isAssistantThinking: StateFlow<Boolean> = _isAssistantThinking.asStateFlow()
 
+    private val _isSyncingAllToCalendar = MutableStateFlow(false)
+    val isSyncingAllToCalendar: StateFlow<Boolean> = _isSyncingAllToCalendar.asStateFlow()
+
     private val _pendingConfirmation = MutableStateFlow<PendingCompleteConfirmation?>(null)
     val pendingConfirmation: StateFlow<PendingCompleteConfirmation?> = _pendingConfirmation.asStateFlow()
 
@@ -126,10 +192,15 @@ class KaryaViewModel(
             taskRepository.ensureDemoTasksSeeded().onFailure { err ->
                 Log.w(TAG, "Initial demo seeding check failed", err)
             }
-            // Wait for initial task snapshot and greet with default briefing of uncompleted tasks
             val firstSuccess = tasksUiState.filterIsInstance<UiState.Success<List<TaskItem>>>().first()
+            val holidays = publicHolidays.value
+            val isWorkingToday = WorkingDayCalendar.isTodayWorkingDay(holidays)
+            val todayIso = WorkingDayCalendar.toIsoDate()
             val initialPending = firstSuccess.data
-                .filter { it.taskStatus == TaskStatus.PENDING }
+                .filter { task ->
+                    task.taskStatus == TaskStatus.PENDING &&
+                        (!task.isRepeating || (isWorkingToday && task.lastCompletedDate != todayIso))
+                }
                 .sortedWith(
                     compareBy<TaskItem> { it.deadlineEpochMs }
                         .thenBy { it.createdAtMs }
@@ -169,10 +240,43 @@ class KaryaViewModel(
         }
     }
 
+    fun addPublicHoliday(dateIso: String, name: String) {
+        holidayPrefsRepository.addHoliday(dateIso, name)
+            .onSuccess {
+                _bannerMessage.value = "Added public holiday: $dateIso"
+            }
+            .onFailure { err ->
+                _bannerMessage.value = err.localizedMessage ?: "Invalid holiday date."
+            }
+    }
+
+    fun removePublicHoliday(dateIso: String) {
+        holidayPrefsRepository.removeHoliday(dateIso)
+        _bannerMessage.value = "Removed public holiday $dateIso."
+    }
+
+    fun resetDefaultHolidays() {
+        holidayPrefsRepository.resetDefaults()
+        _bannerMessage.value = "Restored default public holidays."
+    }
+
+    private suspend fun syncSingleTaskInBackground(
+        action: CalendarSyncAction,
+        task: TaskItem
+    ): AuditSyncStatus {
+        val settings = webhookSettings.value
+        val result = calendarAuditClient.syncTaskEvent(action, task, settings)
+        if (action != CalendarSyncAction.TASK_DELETED) {
+            taskRepository.updateAuditSyncStatus(task.id, result.syncStatus)
+        }
+        return result.syncStatus
+    }
+
     fun addTaskFromDialog(
         title: String,
         deadlineLabel: String,
         deadlineEpochMs: Long,
+        recurrence: TaskRecurrence = TaskRecurrence.SINGLE,
         followUpNote: String? = null
     ) {
         viewModelScope.launch {
@@ -180,10 +284,13 @@ class KaryaViewModel(
                 title = title,
                 deadlineLabel = deadlineLabel,
                 deadlineEpochMs = deadlineEpochMs,
+                recurrence = recurrence,
                 followUpNote = followUpNote
             )
-            result.onSuccess {
-                _bannerMessage.value = "Added '$title' with deadline $deadlineLabel."
+            result.onSuccess { created ->
+                val syncStatus = syncSingleTaskInBackground(CalendarSyncAction.TASK_CREATED, created)
+                val syncSuffix = if (syncStatus == AuditSyncStatus.SYNCED) " · Synced to Calendar" else ""
+                _bannerMessage.value = "Added '$title' (${recurrence.displayLabel})$syncSuffix."
             }.onFailure { err ->
                 _bannerMessage.value = err.localizedMessage ?: "Could not create task."
             }
@@ -197,22 +304,89 @@ class KaryaViewModel(
         title: String,
         deadlineLabel: String,
         deadlineEpochMs: Long,
+        recurrence: TaskRecurrence,
         onSaved: (Result<String>) -> Unit = {}
     ) {
         viewModelScope.launch {
             val result = taskRepository.createTask(
                 title = title,
                 deadlineLabel = deadlineLabel,
-                deadlineEpochMs = deadlineEpochMs
+                deadlineEpochMs = deadlineEpochMs,
+                recurrence = recurrence
             )
-            result.onSuccess {
-                val msg = "Added '$title' with deadline $deadlineLabel."
+            result.onSuccess { created ->
+                val syncStatus = syncSingleTaskInBackground(CalendarSyncAction.TASK_CREATED, created)
+                val syncSuffix = if (syncStatus == AuditSyncStatus.SYNCED) " & synced to Google Calendar" else ""
+                val msg = "Added '$title' (${recurrence.displayLabel}) with deadline $deadlineLabel$syncSuffix."
                 _bannerMessage.value = msg
                 appendAssistantMessage(msg)
+                onSaved(Result.success(created.id))
             }.onFailure { err ->
                 _bannerMessage.value = err.localizedMessage ?: "Could not create task."
+                onSaved(Result.failure(err))
             }
-            onSaved(result)
+        }
+    }
+
+    fun importTasksFromExcel(drafts: List<ImportedTaskDraft>) {
+        if (drafts.isEmpty()) return
+        viewModelScope.launch {
+            taskRepository.importTasks(drafts)
+                .onSuccess { imported ->
+                    val settings = webhookSettings.value
+                    if (settings.isConfigured) {
+                        val allNow = (tasksUiState.value as? UiState.Success)?.data ?: imported
+                        val batchResult = calendarAuditClient.syncAllTasksBatch(allNow, settings)
+                        imported.forEach { task ->
+                            taskRepository.updateAuditSyncStatus(task.id, batchResult.syncStatus)
+                        }
+                        val statusNote = if (batchResult.syncStatus == AuditSyncStatus.SYNCED) {
+                            "and synced all tasks with Google Calendar."
+                        } else {
+                            "(saved locally; Calendar sync: ${batchResult.detailMessage})."
+                        }
+                        _bannerMessage.value = "Imported ${imported.size} task(s) from Excel $statusNote"
+                    } else {
+                        imported.forEach { task ->
+                            taskRepository.updateAuditSyncStatus(task.id, AuditSyncStatus.LOCAL_ONLY)
+                        }
+                        _bannerMessage.value = "Imported ${imported.size} task(s) from Excel alongside your existing tasks."
+                    }
+                    appendAssistantMessage("Imported ${imported.size} tasks from Excel.")
+                }
+                .onFailure { err ->
+                    _bannerMessage.value = err.localizedMessage ?: "Could not import Excel tasks."
+                }
+        }
+    }
+
+    fun syncAllTasksToCalendar() {
+        if (_isSyncingAllToCalendar.value) return
+        viewModelScope.launch {
+            val settings = webhookSettings.value
+            if (!settings.isConfigured) {
+                _bannerMessage.value = "Add a Google Calendar Webhook URL in Settings first to sync all tasks."
+                return@launch
+            }
+            val allTasks = (tasksUiState.value as? UiState.Success)?.data.orEmpty()
+            if (allTasks.isEmpty()) {
+                _bannerMessage.value = "No tasks to sync right now."
+                return@launch
+            }
+            _isSyncingAllToCalendar.value = true
+            try {
+                val result = calendarAuditClient.syncAllTasksBatch(allTasks, settings)
+                allTasks.forEach { task ->
+                    taskRepository.updateAuditSyncStatus(task.id, result.syncStatus)
+                }
+                _bannerMessage.value = if (result.syncStatus == AuditSyncStatus.SYNCED) {
+                    "Synced all ${allTasks.size} tasks to Google Calendar."
+                } else {
+                    "Sync failed: ${result.detailMessage}"
+                }
+            } finally {
+                _isSyncingAllToCalendar.value = false
+            }
         }
     }
 
@@ -222,6 +396,9 @@ class KaryaViewModel(
             if (clean.isEmpty()) return@launch
             taskRepository.updateTaskTitle(taskId = taskId, newTitle = clean)
                 .onSuccess {
+                    taskRepository.getTaskById(taskId)?.let { updated ->
+                        syncSingleTaskInBackground(CalendarSyncAction.TASK_UPDATED, updated)
+                    }
                     _bannerMessage.value = "Updated task name to '$clean'."
                 }
                 .onFailure { err ->
@@ -235,7 +412,8 @@ class KaryaViewModel(
         newTitle: String,
         newDeadlineLabel: String,
         presetDeadlineEpochMs: Long?,
-        newNote: String
+        newNote: String,
+        newRecurrence: TaskRecurrence
     ) {
         viewModelScope.launch {
             val cleanTitle = newTitle.trim()
@@ -266,35 +444,16 @@ class KaryaViewModel(
                 title = cleanTitle,
                 deadlineLabel = finalDeadlineLabel,
                 deadlineEpochMs = finalEpochMs,
-                followUpNote = newNote
-            ).onSuccess {
-                _bannerMessage.value = "Updated '$cleanTitle' ($finalDeadlineLabel)."
+                followUpNote = newNote,
+                recurrence = newRecurrence
+            ).onSuccess { updated ->
+                val syncSuffix = if (updated != null) {
+                    val s = syncSingleTaskInBackground(CalendarSyncAction.TASK_UPDATED, updated)
+                    if (s == AuditSyncStatus.SYNCED) " · Synced" else ""
+                } else ""
+                _bannerMessage.value = "Updated '$cleanTitle' ($finalDeadlineLabel)$syncSuffix."
             }.onFailure { err ->
                 _bannerMessage.value = err.localizedMessage ?: "Could not update task."
-            }
-        }
-    }
-
-    fun rescheduleTaskFromDialog(
-        taskId: String,
-        deadlineLabel: String,
-        deadlineEpochMs: Long,
-        followUpNote: String?,
-        newTitle: String? = null
-    ) {
-        viewModelScope.launch {
-            if (!newTitle.isNullOrBlank()) {
-                taskRepository.updateTaskTitle(taskId, newTitle.trim())
-            }
-            taskRepository.rescheduleTask(
-                taskId = taskId,
-                deadlineLabel = deadlineLabel,
-                deadlineEpochMs = deadlineEpochMs,
-                followUpNote = followUpNote
-            ).onSuccess {
-                _bannerMessage.value = "Updated task deadline to $deadlineLabel."
-            }.onFailure { err ->
-                _bannerMessage.value = err.localizedMessage ?: "Could not reschedule task."
             }
         }
     }
@@ -307,17 +466,29 @@ class KaryaViewModel(
         viewModelScope.launch {
             val settings = webhookSettings.value
             val auditResult = calendarAuditClient.logCompletedTaskToCalendar(task, settings)
-            val result = taskRepository.markTaskCompleted(
-                taskId = task.id,
-                auditSyncStatus = auditResult.syncStatus,
-                followUpNote = followUpNote
-            )
+            val result = if (task.isRepeating) {
+                taskRepository.markRepeatTaskCompletedForDate(
+                    task = task,
+                    completedDateIso = WorkingDayCalendar.toIsoDate(),
+                    auditSyncStatus = auditResult.syncStatus,
+                    followUpNote = followUpNote
+                )
+            } else {
+                taskRepository.markTaskCompleted(
+                    taskId = task.id,
+                    auditSyncStatus = auditResult.syncStatus,
+                    followUpNote = followUpNote
+                )
+            }
             result.onSuccess {
                 _pendingConfirmation.value = null
+                val nextMsg = if (task.isRepeating) {
+                    " It will reappear on ${nextWorkingDayLabel.value}."
+                } else ""
                 val confirmMsg = if (auditResult.syncStatus == AuditSyncStatus.SYNCED) {
-                    "Done! Moved '${task.title}' to Audit and updated Google Calendar."
+                    "Done! Logged '${task.title}' to Audit & Google Calendar.$nextMsg"
                 } else {
-                    "Done! Moved '${task.title}' to Audit History."
+                    "Done! Logged '${task.title}' to Audit History.$nextMsg"
                 }
                 _bannerMessage.value = confirmMsg
                 appendAssistantMessage(confirmMsg, speakReplyAfter = speakReplyAfter)
@@ -334,12 +505,17 @@ class KaryaViewModel(
                 _bannerMessage.value = "Add a Webhook URL in Settings first to sync to Google Calendar."
                 return@launch
             }
-            val auditResult = calendarAuditClient.logCompletedTaskToCalendar(task, settings)
+            val action = if (task.taskStatus == TaskStatus.COMPLETED) {
+                CalendarSyncAction.TASK_COMPLETED
+            } else {
+                CalendarSyncAction.TASK_UPDATED
+            }
+            val syncResult = calendarAuditClient.syncTaskEvent(action, task, settings)
             taskRepository.updateAuditSyncStatus(
                 taskId = task.id,
-                auditSyncStatus = auditResult.syncStatus
+                auditSyncStatus = syncResult.syncStatus
             ).onSuccess {
-                _bannerMessage.value = auditResult.detailMessage
+                _bannerMessage.value = syncResult.detailMessage
             }.onFailure { err ->
                 _bannerMessage.value = err.localizedMessage ?: "Failed updating sync status."
             }
@@ -348,7 +524,16 @@ class KaryaViewModel(
 
     fun deleteTask(taskId: String) {
         viewModelScope.launch {
-            taskRepository.deleteTask(taskId).onFailure { err ->
+            val existing = taskRepository.getTaskById(taskId)
+            taskRepository.deleteTask(taskId).onSuccess {
+                if (existing != null && webhookSettings.value.isConfigured) {
+                    calendarAuditClient.syncTaskEvent(
+                        action = CalendarSyncAction.TASK_DELETED,
+                        task = existing,
+                        settings = webhookSettings.value
+                    )
+                }
+            }.onFailure { err ->
                 _bannerMessage.value = err.localizedMessage ?: "Could not delete task."
             }
         }
@@ -358,62 +543,65 @@ class KaryaViewModel(
         val text = rawInput.trim()
         if (text.isEmpty() || _isAssistantThinking.value) return
 
-        val normalized = text.lowercase().replace(Regex("[^a-z\\s]"), "").trim()
+        val normalized = text.lowercase().replace(Regex("[^a-z ]"), "").replace(Regex("\\s+"), " ").trim()
         if (normalized in setOf("add task", "add a task", "new task", "add", "create task", "create a task")) {
+            _chatMessages.value = _chatMessages.value + ChatMessage(
+                id = UUID.randomUUID().toString(),
+                isFromUser = true,
+                text = text
+            )
+            appendAssistantMessage(
+                text = "Opening Voice Add Task. Please say the task name, whether it is single or repeat, and the deadline.",
+                speakReplyAfter = false
+            )
             _openVoiceAddEvent.value = System.currentTimeMillis()
             return
         }
 
-        val userMsg = ChatMessage(
+        _chatMessages.value = _chatMessages.value + ChatMessage(
             id = UUID.randomUUID().toString(),
             isFromUser = true,
             text = text
         )
-        _chatMessages.value = _chatMessages.value + userMsg
         _isAssistantThinking.value = true
 
         viewModelScope.launch {
             try {
-                val activePending = pendingTasks.value
-                val currentConfirm = _pendingConfirmation.value
+                val pendingSnapshot = pendingTasks.value
+                val recentSnapshot = _chatMessages.value.takeLast(6)
+                val activeConfirm = _pendingConfirmation.value
 
                 val aiResult = aiRepository.processAssistantTurn(
                     userMessage = text,
-                    pendingTasks = activePending,
-                    recentMessages = _chatMessages.value,
-                    activeConfirmation = currentConfirm
+                    pendingTasks = pendingSnapshot,
+                    recentMessages = recentSnapshot,
+                    activeConfirmation = activeConfirm
                 )
 
                 handleAiTurnResult(
                     aiResult = aiResult,
                     userMessage = text,
-                    pending = activePending,
-                    activeConfirmation = currentConfirm,
+                    pending = pendingSnapshot,
+                    activeConfirmation = activeConfirm,
                     speakReplyAfter = speakReplyAfter
-                )
-            } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "AI assistant timed out", e)
-                appendAssistantMessage(
-                    text = "Assistant request timed out. Please try again.",
-                    isError = true
                 )
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
-                val rootCauseMsg = generateSequence<Throwable>(e) { it.cause }
-                    .mapNotNull { it.localizedMessage?.takeIf(String::isNotBlank) }
-                    .lastOrNull()
-                val causeChain = generateSequence<Throwable>(e) { it.cause }
-                    .joinToString(" -> ") { "${it::class.java.simpleName}: ${it.message.orEmpty()}" }
-                Log.e(TAG, "AI assistant failed ($causeChain)", e)
-                val displayError = when {
-                    !rootCauseMsg.isNullOrBlank() && rootCauseMsg != e.localizedMessage ->
-                        "AI request failed: $rootCauseMsg"
-                    !e.localizedMessage.isNullOrBlank() -> e.localizedMessage!!
-                    else -> "Unable to reach Karya AI right now."
-                }
+            } catch (e: TimeoutCancellationException) {
+                Log.e(TAG, "AI assistant request timed out", e)
                 appendAssistantMessage(
-                    text = displayError,
+                    text = "Karya AI took too long to respond. Please check your connection and try again.",
+                    isError = true
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "AI assistant turn failed: ${e::class.java.name}: ${e.message}", e)
+                val causeChain = generateSequence<Throwable>(e) { it.cause }
+                    .take(4)
+                    .joinToString(" -> ") { t ->
+                        "${t::class.java.simpleName}${t.message?.takeIf { m -> m.isNotBlank() }?.let { ": $it" }.orEmpty()}"
+                    }
+                appendAssistantMessage(
+                    text = "AI error: $causeChain",
                     isError = true
                 )
             } finally {
@@ -435,18 +623,21 @@ class KaryaViewModel(
                 val deadline = aiResult.deadlineText
                 if (title.isNullOrBlank() || deadline.isNullOrBlank()) {
                     appendAssistantMessage(
-                        "Which task should I add, and what is the deadline?",
+                        "Which task should I add, is it single or repeat, and what is the deadline?",
                         speakReplyAfter = speakReplyAfter
                     )
                 } else {
                     val hours = aiResult.deadlineHoursFromNow ?: 4.0
                     val deadlineEpochMs = System.currentTimeMillis() +
                         TimeUnit.MINUTES.toMillis((hours * 60.0).toLong().coerceAtLeast(15L))
+                    val recurrence = TaskRecurrence.fromRaw(aiResult.recurrence)
                     taskRepository.createTask(
                         title = title,
                         deadlineLabel = deadline,
-                        deadlineEpochMs = deadlineEpochMs
-                    ).onSuccess {
+                        deadlineEpochMs = deadlineEpochMs,
+                        recurrence = recurrence
+                    ).onSuccess { created ->
+                        syncSingleTaskInBackground(CalendarSyncAction.TASK_CREATED, created)
                         appendAssistantMessage(aiResult.replyText, speakReplyAfter = speakReplyAfter)
                     }.onFailure { err ->
                         appendAssistantMessage(
@@ -536,6 +727,9 @@ class KaryaViewModel(
                         deadlineEpochMs = deadlineEpochMs,
                         followUpNote = aiResult.followUpNote ?: "Follow-up rescheduled via Karya AI"
                     ).onSuccess {
+                        taskRepository.getTaskById(matchedTask.id)?.let { updated ->
+                            syncSingleTaskInBackground(CalendarSyncAction.TASK_UPDATED, updated)
+                        }
                         _pendingConfirmation.value = null
                         appendAssistantMessage(aiResult.replyText, speakReplyAfter = speakReplyAfter)
                     }.onFailure { err ->
@@ -564,6 +758,13 @@ class KaryaViewModel(
                 } else {
                     taskRepository.deleteTask(matchedTask.id)
                         .onSuccess {
+                            if (webhookSettings.value.isConfigured) {
+                                calendarAuditClient.syncTaskEvent(
+                                    action = CalendarSyncAction.TASK_DELETED,
+                                    task = matchedTask,
+                                    settings = webhookSettings.value
+                                )
+                            }
                             if (_pendingConfirmation.value?.taskId == matchedTask.id) {
                                 _pendingConfirmation.value = null
                             }

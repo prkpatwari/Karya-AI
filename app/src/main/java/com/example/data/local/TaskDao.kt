@@ -14,6 +14,9 @@ interface TaskDao {
     @Query("SELECT COUNT(*) FROM tasks")
     suspend fun countTasks(): Int
 
+    @Query("SELECT * FROM tasks WHERE id = :taskId LIMIT 1")
+    suspend fun getTaskById(taskId: String): TaskEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertTask(task: TaskEntity)
 
@@ -59,6 +62,7 @@ interface TaskDao {
             deadlineLabel = :deadlineLabel,
             deadlineEpochMs = :deadlineEpochMs,
             followUpNote = :followUpNote,
+            recurrence = :recurrence,
             updatedAtMs = :updatedAtMs
         WHERE id = :taskId
         """
@@ -69,6 +73,7 @@ interface TaskDao {
         deadlineLabel: String,
         deadlineEpochMs: Long,
         followUpNote: String,
+        recurrence: String,
         updatedAtMs: Long
     )
 
@@ -89,6 +94,22 @@ interface TaskDao {
         completedAtMs: Long,
         auditSyncStatus: String,
         followUpNote: String?,
+        updatedAtMs: Long
+    )
+
+    @Query(
+        """
+        UPDATE tasks
+        SET lastCompletedDate = :completedDateIso,
+            auditSyncStatus = :auditSyncStatus,
+            updatedAtMs = :updatedAtMs
+        WHERE id = :taskId
+        """
+    )
+    suspend fun markRepeatCompletedForDate(
+        taskId: String,
+        completedDateIso: String,
+        auditSyncStatus: String,
         updatedAtMs: Long
     )
 

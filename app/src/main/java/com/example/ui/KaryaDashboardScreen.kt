@@ -1,5 +1,7 @@
 package com.example.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -39,6 +41,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -47,8 +50,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.ExcelImportResult
+import com.example.data.ExcelTaskImporter
 import com.example.model.TaskItem
 import com.example.voice.TtsSpeaker
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class KaryaTab(val label: String) {
     RUNNING("Running"),
@@ -62,10 +70,16 @@ fun KaryaDashboardScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     val tasksState by viewModel.tasksUiState.collectAsStateWithLifecycle()
     val pendingTasks by viewModel.pendingTasks.collectAsStateWithLifecycle()
     val completedTasks by viewModel.completedTasks.collectAsStateWithLifecycle()
+    val publicHolidays by viewModel.publicHolidays.collectAsStateWithLifecycle()
+    val todayNonWorkingReason by viewModel.todayNonWorkingReason.collectAsStateWithLifecycle()
+    val nextWorkingDayLabel by viewModel.nextWorkingDayLabel.collectAsStateWithLifecycle()
+    val hiddenRepeatCount by viewModel.hiddenRepeatTasksCount.collectAsStateWithLifecycle()
+    val isSyncingAll by viewModel.isSyncingAllToCalendar.collectAsStateWithLifecycle()
     val webhookSettings by viewModel.webhookSettings.collectAsStateWithLifecycle()
     val chatMessages by viewModel.chatMessages.collectAsStateWithLifecycle()
     val isThinking by viewModel.isAssistantThinking.collectAsStateWithLifecycle()
@@ -97,6 +111,36 @@ fun KaryaDashboardScreen(
 
     var selectedTab by rememberSaveable { mutableStateOf(KaryaTab.RUNNING) }
     var showVoiceAddSheet by remember { mutableStateOf(false) }
+    var pendingImportResult by remember { mutableStateOf<ExcelImportResult?>(null) }
+
+    val excelPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val parsed = withContext(Dispatchers.IO) {
+                    ExcelTaskImporter.importFromUri(context, uri)
+                }
+                parsed.onSuccess { result ->
+                    pendingImportResult = result
+                }.onFailure { err ->
+                    viewModel.showBanner(err.localizedMessage ?: "Failed to read Excel file.")
+                }
+            }
+        }
+    }
+
+    val launchExcelPicker: () -> Unit = {
+        excelPickerLauncher.launch(
+            arrayOf(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "application/vnd.ms-excel",
+                "text/csv",
+                "text/comma-separated-values",
+                "*/*"
+            )
+        )
+    }
 
     LaunchedEffect(openVoiceAddEvent) {
         if (openVoiceAddEvent != null) {
@@ -147,7 +191,7 @@ fun KaryaDashboardScreen(
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Settings,
-                                    contentDescription = "Google Calendar Webhook Settings",
+                                    contentDescription = "Google Calendar Sync & Holidays Settings",
                                     modifier = Modifier.size(22.dp)
                                 )
                             }
@@ -231,6 +275,10 @@ fun KaryaDashboardScreen(
                             KaryaTab.RUNNING -> RunningTab(
                                 tasksState = tasksState,
                                 pendingTasks = pendingTasks,
+                                todayNonWorkingReason = todayNonWorkingReason,
+                                nextWorkingDayLabel = nextWorkingDayLabel,
+                                hiddenRepeatTasksCount = hiddenRepeatCount,
+                                isSyncingAll = isSyncingAll,
                                 chatMessages = chatMessages,
                                 isThinking = isThinking,
                                 isSpeaking = isSpeaking,
@@ -238,6 +286,8 @@ fun KaryaDashboardScreen(
                                     ttsSpeaker.stop()
                                     showVoiceAddSheet = true
                                 },
+                                onUploadExcelClick = launchExcelPicker,
+                                onSyncAllCalendarClick = { viewModel.syncAllTasksToCalendar() },
                                 onReadAloudPending = {
                                     ttsSpeaker.speak(viewModel.buildPendingBriefingText())
                                 },
@@ -246,6 +296,7 @@ fun KaryaDashboardScreen(
                                 onConfirmCompleteFromChat = { task -> viewModel.confirmCompleteTask(task) },
                                 onEditTaskName = { task -> taskToEdit = task },
                                 onRequestReschedule = { task -> taskToEdit = task },
+                                onRetrySyncTask = { task -> viewModel.retryCalendarAuditSync(task) },
                                 onDeleteTask = { task -> viewModel.deleteTask(task.id) },
                                 onSendAssistantMessage = { text, speakAfter ->
                                     viewModel.sendChatMessage(text, speakAfter)
@@ -272,10 +323,21 @@ fun KaryaDashboardScreen(
         VoiceAddTaskSheet(
             ttsSpeaker = ttsSpeaker,
             onParseDeadline = { spoken -> viewModel.parseSpokenDeadline(spoken) },
-            onSaveTask = { title, deadlineLabel, epochMs, onDone ->
-                viewModel.addTaskFromVoice(title, deadlineLabel, epochMs, onDone)
+            onSaveTask = { title, deadlineLabel, epochMs, recurrence, onDone ->
+                viewModel.addTaskFromVoice(title, deadlineLabel, epochMs, recurrence, onDone)
             },
             onDismiss = { showVoiceAddSheet = false }
+        )
+    }
+
+    pendingImportResult?.let { importResult ->
+        ExcelImportPreviewDialog(
+            importResult = importResult,
+            onDismiss = { pendingImportResult = null },
+            onConfirmImport = {
+                viewModel.importTasksFromExcel(importResult.tasks)
+                pendingImportResult = null
+            }
         )
     }
 
@@ -283,14 +345,15 @@ fun KaryaDashboardScreen(
         EditTaskDialog(
             task = target,
             onDismiss = { taskToEdit = null },
-            onConfirmSave = { newTitle, newDeadlineLabel, presetEpochMs, newNote ->
+            onConfirmSave = { newTitle, newDeadlineLabel, presetEpochMs, newNote, newRecurrence ->
                 taskToEdit = null
                 viewModel.updateTaskDetails(
                     task = target,
                     newTitle = newTitle,
                     newDeadlineLabel = newDeadlineLabel,
                     presetDeadlineEpochMs = presetEpochMs,
-                    newNote = newNote
+                    newNote = newNote,
+                    newRecurrence = newRecurrence
                 )
             }
         )
@@ -300,6 +363,7 @@ fun KaryaDashboardScreen(
         CompleteConfirmationDialog(
             task = target,
             webhookConfigured = webhookSettings.isConfigured,
+            nextWorkingDayLabel = nextWorkingDayLabel,
             onDismiss = { taskToConfirmComplete = null },
             onConfirmComplete = {
                 taskToConfirmComplete = null
@@ -311,10 +375,16 @@ fun KaryaDashboardScreen(
     if (showWebhookSheet) {
         WebhookSettingsSheet(
             currentSettings = webhookSettings,
+            holidays = publicHolidays,
+            isSyncingAll = isSyncingAll,
             onDismiss = { showWebhookSheet = false },
             onSave = { url, token ->
                 viewModel.saveWebhookSettings(url, token)
-            }
+            },
+            onSyncAllNow = { viewModel.syncAllTasksToCalendar() },
+            onAddHoliday = { dateIso, name -> viewModel.addPublicHoliday(dateIso, name) },
+            onRemoveHoliday = { dateIso -> viewModel.removePublicHoliday(dateIso) },
+            onResetHolidays = { viewModel.resetDefaultHolidays() }
         )
     }
 }

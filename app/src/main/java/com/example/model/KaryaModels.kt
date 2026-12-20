@@ -10,6 +10,18 @@ enum class TaskStatus(val wireValue: String) {
     }
 }
 
+enum class TaskRecurrence(val wireValue: String, val displayLabel: String) {
+    SINGLE("single", "Single"),
+    REPEAT("repeat", "Repeat (Working Days)");
+
+    companion object {
+        fun fromRaw(raw: String?): TaskRecurrence = when (raw?.trim()?.lowercase()) {
+            "repeat", "daily", "recurring", "working_days", "workdays" -> REPEAT
+            else -> SINGLE
+        }
+    }
+}
+
 enum class AuditSyncStatus(val wireValue: String) {
     NONE("none"),
     LOCAL_ONLY("local_only"),
@@ -32,14 +44,35 @@ data class TaskItem(
     val auditSyncStatus: String = AuditSyncStatus.NONE.wireValue,
     val createdAtMs: Long = 0L,
     val updatedAtMs: Long = 0L,
-    val completedAtMs: Long? = null
+    val completedAtMs: Long? = null,
+    val recurrence: String = TaskRecurrence.SINGLE.wireValue,
+    val lastCompletedDate: String? = null
 ) {
     val taskStatus: TaskStatus
         get() = TaskStatus.fromRaw(status)
 
     val syncStatus: AuditSyncStatus
         get() = AuditSyncStatus.fromRaw(auditSyncStatus)
+
+    val taskRecurrence: TaskRecurrence
+        get() = TaskRecurrence.fromRaw(recurrence)
+
+    val isRepeating: Boolean
+        get() = taskRecurrence == TaskRecurrence.REPEAT
 }
+
+data class PublicHoliday(
+    val dateIso: String, // yyyy-MM-dd
+    val name: String
+)
+
+data class ImportedTaskDraft(
+    val title: String,
+    val deadlineLabel: String,
+    val deadlineEpochMs: Long,
+    val recurrence: TaskRecurrence,
+    val followUpNote: String = ""
+)
 
 data class PendingCompleteConfirmation(
     val taskId: String,
