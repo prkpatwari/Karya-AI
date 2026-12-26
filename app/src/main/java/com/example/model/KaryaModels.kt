@@ -1,5 +1,17 @@
 package com.example.model
 
+enum class TaskCategory(val wireValue: String, val displayLabel: String, val tabLabel: String) {
+    OFFICE("office", "Office Task", "Office"),
+    PERSONAL("personal", "Personal Task", "Personal");
+
+    companion object {
+        fun fromRaw(raw: String?): TaskCategory = when (raw?.trim()?.lowercase()) {
+            "personal", "home", "private" -> PERSONAL
+            else -> OFFICE
+        }
+    }
+}
+
 enum class TaskStatus(val wireValue: String) {
     PENDING("pending"),
     COMPLETED("completed");
@@ -46,7 +58,8 @@ data class TaskItem(
     val updatedAtMs: Long = 0L,
     val completedAtMs: Long? = null,
     val recurrence: String = TaskRecurrence.SINGLE.wireValue,
-    val lastCompletedDate: String? = null
+    val lastCompletedDate: String? = null,
+    val category: String = TaskCategory.OFFICE.wireValue
 ) {
     val taskStatus: TaskStatus
         get() = TaskStatus.fromRaw(status)
@@ -59,6 +72,9 @@ data class TaskItem(
 
     val isRepeating: Boolean
         get() = taskRecurrence == TaskRecurrence.REPEAT
+
+    val taskCategory: TaskCategory
+        get() = TaskCategory.fromRaw(category)
 }
 
 data class PublicHoliday(

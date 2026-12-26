@@ -18,16 +18,20 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EventBusy
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.material.icons.filled.Work
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -52,14 +56,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.data.DRIVE_FOLDER_NAME
 import com.example.data.ExcelImportResult
 import com.example.data.WebhookSettings
 import com.example.model.PublicHoliday
+import com.example.model.TaskCategory
 import com.example.model.TaskItem
 import com.example.model.TaskRecurrence
+import com.example.util.DeadlineBucket
+import com.example.util.TaskSorting
 import java.util.concurrent.TimeUnit
 
 private data class DeadlinePreset(
@@ -254,7 +264,8 @@ fun EditTaskDialog(
         newDeadlineLabel: String,
         presetDeadlineEpochMs: Long?,
         newNote: String,
-        newRecurrence: TaskRecurrence
+        newRecurrence: TaskRecurrence,
+        newCategory: TaskCategory
     ) -> Unit
 ) {
     var title by remember(task.id) { mutableStateOf(task.title) }
@@ -262,11 +273,13 @@ fun EditTaskDialog(
     var presetEpochMs by remember(task.id) { mutableStateOf<Long?>(null) }
     var note by remember(task.id) { mutableStateOf(task.followUpNote) }
     var recurrence by remember(task.id) { mutableStateOf(task.taskRecurrence) }
+    var category by remember(task.id) { mutableStateOf(task.taskCategory) }
 
     val hasChanges = title.trim() != task.title.trim() ||
         deadlineLabel.trim() != task.deadlineLabel.trim() ||
         note.trim() != task.followUpNote.trim() ||
-        recurrence != task.taskRecurrence
+        recurrence != task.taskRecurrence ||
+        category != task.taskCategory
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -301,6 +314,40 @@ fun EditTaskDialog(
                     selected = recurrence,
                     onSelected = { recurrence = it }
                 )
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Tab / Category",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = category == TaskCategory.OFFICE,
+                            onClick = { category = TaskCategory.OFFICE },
+                            leadingIcon = {
+                                Icon(Icons.Default.Work, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            label = { Text("Office", style = MaterialTheme.typography.labelMedium) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("edit_category_office_chip")
+                        )
+                        FilterChip(
+                            selected = category == TaskCategory.PERSONAL,
+                            onClick = { category = TaskCategory.PERSONAL },
+                            leadingIcon = {
+                                Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            label = { Text("Personal", style = MaterialTheme.typography.labelMedium) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("edit_category_personal_chip")
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = deadlineLabel,
                     onValueChange = {
@@ -372,7 +419,8 @@ fun EditTaskDialog(
                         deadlineLabel.trim(),
                         presetEpochMs,
                         note.trim(),
-                        recurrence
+                        recurrence,
+                        category
                     )
                 },
                 enabled = title.isNotBlank() && deadlineLabel.isNotBlank() && hasChanges,
@@ -392,11 +440,13 @@ fun EditTaskDialog(
 @Composable
 fun ExcelImportPreviewDialog(
     importResult: ExcelImportResult,
+    categoryLabel: String = "Office Task",
     onDismiss: () -> Unit,
     onConfirmImport: () -> Unit
 ) {
     val repeatCount = importResult.tasks.count { it.recurrence == TaskRecurrence.REPEAT }
     val singleCount = importResult.tasks.size - repeatCount
+    val nowMs = remember(importResult) { System.currentTimeMillis() }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -409,22 +459,25 @@ fun ExcelImportPreviewDialog(
         },
         title = {
             Text(
-                text = "Import Excel Tasks",
+                text = "Import to $categoryLabel",
                 style = MaterialTheme.typography.titleLarge
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "${importResult.fileName}: Found ${importResult.tasks.size} task(s) ($singleCount single, $repeatCount repeat). Your existing tasks will stay in the list.",
+                    text = "${importResult.fileName}: ${importResult.tasks.size} unique task(s) sorted Overdue → Today → Upcoming ($singleCount single, $repeatCount repeat).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                if (importResult.skippedRows > 0) {
+                if (importResult.duplicateCount > 0 || importResult.skippedRows > 0) {
                     Text(
-                        text = "${importResult.skippedRows} empty row(s) skipped.",
+                        text = buildString {
+                            if (importResult.duplicateCount > 0) append("${importResult.duplicateCount} duplicate(s) removed. ")
+                            if (importResult.skippedRows > 0) append("${importResult.skippedRows} empty row(s) skipped.")
+                        }.trim(),
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = Color(0xFFB45309)
                     )
                 }
                 LazyColumn(
@@ -434,6 +487,12 @@ fun ExcelImportPreviewDialog(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     items(importResult.tasks) { draft ->
+                        val bucket = TaskSorting.bucketFor(draft.deadlineEpochMs, nowMs)
+                        val badgeColor = when (bucket) {
+                            DeadlineBucket.OVERDUE -> Color(0xFFDC2626)
+                            DeadlineBucket.TODAY -> Color(0xFFD97706)
+                            DeadlineBucket.UPCOMING -> Color(0xFF4338CA)
+                        }
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant,
@@ -445,14 +504,15 @@ fun ExcelImportPreviewDialog(
                             ) {
                                 Text(
                                     text = draft.title,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = "${draft.deadlineLabel} · ${draft.recurrence.displayLabel}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary
+                                    text = "${bucket.label} · ${draft.deadlineLabel} · ${draft.recurrence.displayLabel}",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = badgeColor
                                 )
                             }
                         }
@@ -490,12 +550,12 @@ fun CompleteConfirmationDialog(
             Icon(
                 imageVector = Icons.Default.CheckCircle,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.secondary
+                tint = Color(0xFF059669)
             )
         },
         title = {
             Text(
-                text = "Confirm Task Completion",
+                text = "Confirm Completion",
                 style = MaterialTheme.typography.titleLarge
             )
         },
@@ -513,7 +573,8 @@ fun CompleteConfirmationDialog(
                     ) {
                         Text(
                             text = task.title,
-                            style = MaterialTheme.typography.titleMedium,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onPrimaryContainer
                         )
                         Text(
@@ -526,14 +587,12 @@ fun CompleteConfirmationDialog(
                 Text(
                     text = buildString {
                         if (task.isRepeating) {
-                            append("This will log today's completion in Audit History and hide this repeating task until the next working day ($nextWorkingDayLabel).")
+                            append("Logs today's completion in Audit History and hides this repeat task until the next working day ($nextWorkingDayLabel).")
                         } else {
-                            append("This will move '${task.title}' to Audit History.")
+                            append("Moves '${task.title}' to Audit History.")
                         }
                         if (webhookConfigured) {
-                            append(" Google Calendar will also be updated.")
-                        } else {
-                            append(" Configure a Calendar Webhook URL in Settings anytime to sync with Google Calendar.")
+                            append(" Daily Google Drive report ($DRIVE_FOLDER_NAME) will also update.")
                         }
                     },
                     style = MaterialTheme.typography.bodySmall,
@@ -545,12 +604,12 @@ fun CompleteConfirmationDialog(
             Button(
                 onClick = onConfirmComplete,
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.secondary,
-                    contentColor = MaterialTheme.colorScheme.onSecondary
+                    containerColor = Color(0xFF059669),
+                    contentColor = Color.White
                 ),
                 modifier = Modifier.testTag("confirm_complete_task_button")
             ) {
-                Text("Mark Completed")
+                Text("Mark Done")
             }
         },
         dismissButton = {
@@ -561,15 +620,61 @@ fun CompleteConfirmationDialog(
     )
 }
 
+@Composable
+fun ExitConfirmDialog(
+    onDismiss: () -> Unit,
+    onConfirmExit: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.ExitToApp,
+                contentDescription = null,
+                tint = Color(0xFFDC2626)
+            )
+        },
+        title = {
+            Text("Exit Karya AI?", style = MaterialTheme.typography.titleLarge)
+        },
+        text = {
+            Text(
+                text = "All your tasks and audit history are saved safely on this device.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirmExit,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFFDC2626),
+                    contentColor = Color.White
+                ),
+                modifier = Modifier.testTag("confirm_exit_app_button")
+            ) {
+                Text("Exit App")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Stay")
+            }
+        }
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun WebhookSettingsSheet(
     currentSettings: WebhookSettings,
     holidays: List<PublicHoliday>,
-    isSyncingAll: Boolean,
+    isBackingUpDrive: Boolean,
     onDismiss: () -> Unit,
     onSave: (url: String, secretToken: String) -> Unit,
-    onSyncAllNow: () -> Unit,
+    onBackupDriveNow: () -> Unit,
+    onExportDailyCsv: () -> Unit,
+    onExportSampleTemplate: () -> Unit,
     onAddHoliday: (dateIso: String, name: String) -> Unit,
     onRemoveHoliday: (dateIso: String) -> Unit,
     onResetHolidays: () -> Unit
@@ -594,18 +699,18 @@ fun WebhookSettingsSheet(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Default.CalendarMonth,
+                    imageVector = Icons.Default.FolderOpen,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary
                 )
                 Text(
-                    text = "Google Calendar Sync & Holidays",
+                    text = "Google Drive Backup & Holidays",
                     style = MaterialTheme.typography.titleLarge
                 )
             }
 
             Text(
-                text = "Paste your Google Apps Script Web App URL or n8n Webhook URL. Every task added, uploaded from Excel, updated, deleted, or completed syncs automatically.",
+                text = "Paste your Google Drive Apps Script Web App URL. Karya AI creates a '$DRIVE_FOLDER_NAME' folder in your Drive and updates daily date-wise CSV files listing Completed & Pending tasks.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -613,23 +718,23 @@ fun WebhookSettingsSheet(
             OutlinedTextField(
                 value = webhookUrl,
                 onValueChange = { webhookUrl = it },
-                label = { Text("Webhook / Web App URL") },
+                label = { Text("Google Drive Web App URL") },
                 placeholder = { Text("https://script.google.com/macros/s/.../exec") },
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("webhook_url_input")
+                    .testTag("drive_webhook_url_input")
             )
 
             OutlinedTextField(
                 value = secretToken,
                 onValueChange = { secretToken = it },
                 label = { Text("Secret Token") },
-                placeholder = { Text("Your webhook secret token") },
+                placeholder = { Text("Your Drive script secret token") },
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("webhook_token_input")
+                    .testTag("drive_webhook_token_input")
             )
 
             Row(
@@ -637,51 +742,58 @@ fun WebhookSettingsSheet(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 OutlinedButton(
-                    onClick = onSyncAllNow,
-                    enabled = !isSyncingAll,
+                    onClick = onBackupDriveNow,
+                    enabled = !isBackingUpDrive,
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
-                        .testTag("sync_all_calendar_button")
+                        .testTag("backup_drive_now_button")
                 ) {
-                    if (isSyncingAll) {
+                    if (isBackingUpDrive) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(16.dp),
                             strokeWidth = 2.dp
                         )
                     } else {
-                        Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
                     }
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Sync All Now")
+                    Text("Backup Drive")
                 }
 
                 Button(
-                    onClick = {
-                        onSave(webhookUrl, secretToken)
-                    },
+                    onClick = { onSave(webhookUrl, secretToken) },
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
-                        .testTag("save_webhook_settings_button")
+                        .testTag("save_drive_settings_button")
                 ) {
                     Text("Save URL")
                 }
             }
 
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant,
+            OutlinedButton(
+                onClick = onExportDailyCsv,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
+                    .height(48.dp)
+                    .testTag("export_daily_csv_button")
             ) {
-                Text(
-                    text = "Webhook actions: task_created, task_updated, task_deleted, audit_log, bulk_sync\nIncludes: task_id, title, deadline, deadline_iso, recurrence (single/repeat), status, note.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(10.dp)
-                )
+                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Save Today's Excel / CSV Report to Phone")
+            }
+
+            OutlinedButton(
+                onClick = onExportSampleTemplate,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("export_sample_template_button")
+            ) {
+                Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Save Sample Excel Upload Template")
             }
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
@@ -714,7 +826,7 @@ fun WebhookSettingsSheet(
             }
 
             Text(
-                text = "Repeating tasks are automatically hidden on Sundays, 2nd & 4th Saturdays, and the public holidays below, and reappear on the next working day.",
+                text = "Repeating tasks skip Sundays, 2nd & 4th Saturdays, and the public holidays below, and reappear on the next working day.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

@@ -10,7 +10,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.ai.AiAssistantRepository
-import com.example.data.GoogleCalendarAuditClient
+import com.example.data.GoogleDriveBackupClient
 import com.example.data.HolidayPreferencesRepository
 import com.example.data.TaskRepository
 import com.example.data.WebhookPreferencesRepository
@@ -51,7 +51,7 @@ private fun StandaloneKaryaApp() {
                     aiRepository = AiAssistantRepository(),
                     webhookPrefsRepository = WebhookPreferencesRepository(app),
                     holidayPrefsRepository = HolidayPreferencesRepository(app),
-                    calendarAuditClient = GoogleCalendarAuditClient()
+                    driveBackupClient = GoogleDriveBackupClient()
                 )
             }
         }

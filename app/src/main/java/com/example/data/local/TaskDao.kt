@@ -63,6 +63,7 @@ interface TaskDao {
             deadlineEpochMs = :deadlineEpochMs,
             followUpNote = :followUpNote,
             recurrence = :recurrence,
+            category = :category,
             updatedAtMs = :updatedAtMs
         WHERE id = :taskId
         """
@@ -74,6 +75,7 @@ interface TaskDao {
         deadlineEpochMs: Long,
         followUpNote: String,
         recurrence: String,
+        category: String,
         updatedAtMs: Long
     )
 
@@ -123,6 +125,23 @@ interface TaskDao {
     )
     suspend fun updateAuditSyncStatus(
         taskId: String,
+        auditSyncStatus: String,
+        updatedAtMs: Long
+    )
+
+    @Query(
+        """
+        UPDATE tasks
+        SET status = :status,
+            completedAtMs = NULL,
+            auditSyncStatus = :auditSyncStatus,
+            updatedAtMs = :updatedAtMs
+        WHERE id = :taskId
+        """
+    )
+    suspend fun reopenTask(
+        taskId: String,
+        status: String,
         auditSyncStatus: String,
         updatedAtMs: Long
     )

@@ -147,10 +147,10 @@ class AiAssistantRepository {
 
             3. UPDATE TASK ("task update", "update task", "update", "reschedule", "done", "complete", "move to audit"):
                - If no specific task is named, ask which pending task to update (referencing the most urgent pending task) and ask:
-                 "Is this task completed (to move to Audit and update Google Calendar), or should I set a follow-up deadline?"
+                 "Is this task completed (to move to Audit History), or should I set a follow-up deadline?"
                - If user asks to follow up / reschedule a specific pending task with a new deadline, return intent RESCHEDULE_TASK with targetTaskId, deadlineText, deadlineHoursFromNow, followUpNote, and confirm concisely in English.
                - SAFETY RULE FOR COMPLETION: NEVER mark a task completed without first confirming the specific task name!
-                 * If user says "done" / "complete" / "move to audit" and there is NO active confirmation for that exact task yet, return intent REQUEST_COMPLETE_CONFIRMATION with targetTaskId and ask them to confirm marking '[Exact Task Title]' as completed to move it to Audit History and log it to Google Calendar.
+                 * If user says "done" / "complete" / "move to audit" and there is NO active confirmation for that exact task yet, return intent REQUEST_COMPLETE_CONFIRMATION with targetTaskId and ask them to confirm marking '[Exact Task Title]' as completed to move it to Audit History.
                  * Only return CONFIRM_COMPLETE if an active pending confirmation was already presented for that targetTaskId AND the user explicitly confirms ("yes", "confirm", or repeats the task name + done).
 
             4. DELETE TASK ("delete task", "delete", "remove task", "remove"):

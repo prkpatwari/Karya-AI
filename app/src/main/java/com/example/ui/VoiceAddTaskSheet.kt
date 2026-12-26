@@ -110,6 +110,7 @@ private val QUICK_DEADLINES = listOf(
 @Composable
 fun VoiceAddTaskSheet(
     ttsSpeaker: TtsSpeaker,
+    sheetTitle: String = "Voice Add Task",
     onParseDeadline: suspend (String) -> ParsedDeadline,
     onSaveTask: (
         title: String,
@@ -399,7 +400,7 @@ fun VoiceAddTaskSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Voice Add Task",
+                        text = sheetTitle,
                         style = MaterialTheme.typography.titleLarge,
                         color = MaterialTheme.colorScheme.onSurface
                     )

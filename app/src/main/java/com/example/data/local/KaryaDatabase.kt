@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [TaskEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class KaryaDatabase : RoomDatabase() {
@@ -29,6 +29,14 @@ abstract class KaryaDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE tasks ADD COLUMN category TEXT NOT NULL DEFAULT 'office'"
+                )
+            }
+        }
+
         @Volatile
         private var instance: KaryaDatabase? = null
 
@@ -39,7 +47,7 @@ abstract class KaryaDatabase : RoomDatabase() {
                     KaryaDatabase::class.java,
                     DATABASE_NAME
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { instance = it }
             }

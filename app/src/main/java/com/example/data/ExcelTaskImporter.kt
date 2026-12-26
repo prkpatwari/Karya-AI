@@ -6,6 +6,7 @@ import android.provider.OpenableColumns
 import android.util.Xml
 import com.example.model.ImportedTaskDraft
 import com.example.model.TaskRecurrence
+import com.example.util.TaskSorting
 import org.xmlpull.v1.XmlPullParser
 import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
@@ -20,7 +21,8 @@ import java.util.zip.ZipInputStream
 data class ExcelImportResult(
     val fileName: String,
     val tasks: List<ImportedTaskDraft>,
-    val skippedRows: Int
+    val skippedRows: Int,
+    val duplicateCount: Int = 0
 )
 
 object ExcelTaskImporter {
@@ -437,10 +439,12 @@ object ExcelTaskImporter {
             )
         }
 
+        val (sortedUnique, duplicateCount) = TaskSorting.dedupeAndSortDrafts(drafts, now)
         return ExcelImportResult(
             fileName = fileName,
-            tasks = drafts,
-            skippedRows = skipped
+            tasks = sortedUnique,
+            skippedRows = skipped,
+            duplicateCount = duplicateCount
         )
     }
 
