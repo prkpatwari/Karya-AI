@@ -242,26 +242,6 @@ fun KaryaDashboardScreen(
         }
     }
 
-    val templateCsvExportLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("text/csv")
-    ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                try {
-                    val template = viewModel.buildSampleUploadTemplateCsv()
-                    withContext(Dispatchers.IO) {
-                        context.contentResolver.openOutputStream(uri)?.use { out ->
-                            out.write(template.toByteArray(Charsets.UTF_8))
-                        }
-                    }
-                    viewModel.showBanner("Sample Excel upload template saved.")
-                } catch (e: Exception) {
-                    viewModel.showBanner(e.localizedMessage ?: "Failed to save template.")
-                }
-            }
-        }
-    }
-
     val launchExcelPicker: () -> Unit = {
         excelPickerLauncher.launch(
             arrayOf(
